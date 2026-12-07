@@ -62,6 +62,7 @@ def test_tts_routing_logic():
         # Mock English and Arabic synthesis internal methods
         with patch.object(tts, "_synthesize_english", return_value=None) as mock_en, \
              patch.object(tts, "_synthesize_arabic", return_value=None) as mock_ar, \
+             patch.object(tts, "_synthesize_gemini", return_value=None), \
              patch.object(tts, "_synthesize_groq", return_value=None):
 
             # English input
@@ -299,7 +300,8 @@ def test_piper_routing_and_cache(monkeypatch):
 
     tts = _make_quiet_engine(monkeypatch)
     fake = np.ones(2400, dtype=np.float32)
-    with patch.object(tts, "_synthesize_groq", return_value=None) as mock_groq, \
+    with patch.object(tts, "_synthesize_gemini", return_value=None), \
+         patch.object(tts, "_synthesize_groq", return_value=None) as mock_groq, \
          patch.object(tts, "_synthesize_piper", return_value=fake) as mock_piper, \
          patch.object(tts, "_synthesize_english", return_value=None) as mock_en, \
          patch.object(tts, "_synthesize_arabic", return_value=None) as mock_ar:
@@ -323,7 +325,8 @@ def test_piper_fallback_to_legacy(monkeypatch):
 
     tts = _make_quiet_engine(monkeypatch)
     legacy = np.ones(1200, dtype=np.float32)
-    with patch.object(tts, "_synthesize_groq", return_value=None), \
+    with patch.object(tts, "_synthesize_gemini", return_value=None), \
+         patch.object(tts, "_synthesize_groq", return_value=None), \
          patch.object(tts, "_synthesize_piper", return_value=None), \
          patch.object(tts, "_synthesize_english", return_value=legacy) as mock_en:
         out = tts._synthesize("Hello friend, how is the weather today?")
@@ -336,7 +339,8 @@ def test_kokoro_mode_skips_piper(monkeypatch):
     monkeypatch.setattr(cfg, "TTS_ENGINE", "kokoro")
 
     tts = _make_quiet_engine(monkeypatch)
-    with patch.object(tts, "_synthesize_groq", return_value=None), \
+    with patch.object(tts, "_synthesize_gemini", return_value=None), \
+         patch.object(tts, "_synthesize_groq", return_value=None), \
          patch.object(tts, "_synthesize_piper", return_value=None) as mock_piper, \
          patch.object(tts, "_synthesize_english", return_value=None) as mock_en, \
          patch.object(tts, "_synthesize_arabic", return_value=None) as mock_ar:

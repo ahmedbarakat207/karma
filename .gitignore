@@ -35,6 +35,9 @@ Thumbs.db
 *.sqlite
 *.sqlite3
 memory.db
+session.txt
+data/config_overrides.json
+data/.groq_tts_blocked_until
 
 # Machine Learning Models & Weights
 *.pt

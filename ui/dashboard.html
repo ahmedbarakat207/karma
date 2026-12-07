@@ -22,7 +22,7 @@ body{background:var(--bg);color:var(--ink);font-family:var(--font-d);font-size:1
 .hidden{display:none!important}
 
 /* top strip */
-#top-hud{min-height:54px;display:flex;align-items:stretch;justify-content:space-between;background:#020406;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+#top-hud{min-height:54px;display:flex;align-items:stretch;justify-content:space-between;background:#020406;border-bottom:1px solid var(--line);position:relative;z-index:5;flex-wrap:wrap}
 .hud-left{display:flex;align-items:center;gap:12px;padding:8px 16px;border-right:1px solid var(--line)}
 .brand-block{width:28px;height:28px;background:var(--blue);color:#00101f;font-weight:700;font-size:1.05rem;line-height:28px;text-align:center}
 .brand-word{font-weight:700;font-size:1.05rem;letter-spacing:0.22em}
@@ -42,8 +42,11 @@ body{background:var(--bg);color:var(--ink);font-family:var(--font-d);font-size:1
 .rule-blue{height:2px;background:var(--blue)}
 
 /* tab rail */
-.console-nav-rail{display:flex;background:#020406;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10;overflow-x:auto;-webkit-overflow-scrolling:touch}
-.console-tabs{display:flex;align-items:stretch;min-width:max-content;width:100%}
+.console-nav-rail{display:flex;background:#020406;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10;overflow:visible}
+/* Tab menu: wrap instead of clipping. On a 1024px console the nine tabs
+   no longer fit on one row, so they flow onto a second row and every tab
+   (including SETTINGS / INJECT) stays reachable at init. */
+.console-tabs{display:flex;align-items:stretch;flex-wrap:wrap;width:100%}
 .nav-tab-btn{display:flex;align-items:center;gap:9px;padding:12px 18px;cursor:pointer;background:transparent;border:none;border-right:1px solid var(--line);border-bottom:2px solid transparent;color:var(--mut);font-family:var(--font-m);font-size:0.66rem;font-weight:600;letter-spacing:0.12em;white-space:nowrap;transition:background .15s,color .15s,border-color .15s}
 .nav-tab-btn:hover{color:var(--ink);background:var(--panel)}
 .nav-tab-btn.on{background:#041220;color:var(--blue-ice);border-bottom:2px solid var(--blue)}
@@ -111,7 +114,7 @@ pre.log{background:#000;border:1px solid var(--line);padding:12px 14px;height:42
 /* camera */
 .cad-canvas-frame{position:relative;display:flex;border:1px solid var(--line-2);background:#000;min-height:200px;overflow:hidden}
 img.cam{width:100%;display:block;background:#000}
-.cfg{display:grid;grid-template-columns:1fr 170px;gap:12px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
+.cfg{display:grid;grid-template-columns:1fr 240px;gap:12px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
 .cfg label{font-family:var(--font-m);font-size:0.62rem;font-weight:600;letter-spacing:0.12em;color:var(--mut);overflow-wrap:anywhere}
 .msg{font-family:var(--font-m);font-size:0.66rem;color:var(--mut);margin-top:8px;min-height:18px}
 
@@ -144,12 +147,14 @@ img.cam{width:100%;display:block;background:#000}
 /* model switcher */
 .os-model-pill{border-left-color:var(--blue);margin-left:10px}
 .os-model-pill.is-groq{border-left-color:#eab308}
+.os-model-pill.is-gemini{border-left-color:#4ade80}
 .os-model-tag{font-family:var(--font-m);font-size:0.55rem;font-weight:700;letter-spacing:0.14em;padding:1px 5px;background:var(--line-2);color:var(--blue-ice)}
 .os-model-pill.is-groq .os-model-tag{background:#3d2e00;color:#fde047}
+.os-model-pill.is-gemini .os-model-tag{background:#052e16;color:#4ade80}
 .os-quick-switch-btn{background:transparent;border:1px solid var(--line-2);color:var(--mut);font-family:var(--font-m);font-size:0.54rem;font-weight:600;letter-spacing:0.1em;padding:2px 7px;cursor:pointer;margin-left:4px}
 .os-quick-switch-btn:hover{background:var(--blue);color:#00101f;border-color:var(--blue)}
 
-.model-choice-btns{display:grid;grid-template-columns:1fr 1fr;gap:0;border:1px solid var(--line-2);background:#000}
+.model-choice-btns{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border:1px solid var(--line-2);background:#000}
 .model-tab-btn{background:transparent;border:none;padding:12px 14px;color:var(--mut);cursor:pointer;text-align:left;font-family:var(--font-d);display:flex;flex-direction:column;gap:3px}
 .model-tab-btn + .model-tab-btn{border-left:1px solid var(--line-2)}
 .model-tab-btn:hover{background:var(--panel);color:var(--ink)}
@@ -226,24 +231,49 @@ img.cam{width:100%;display:block;background:#000}
           <span class="mini-tag" id="model-active-badge">LOCAL · LLAMA_CPP</span>
         </div>
         <div class="model-choice-btns">
-          <button type="button" class="model-tab-btn on" id="btn-tab-local">
-            <span class="m-tab-title">LOCAL MODEL</span>
-            <span class="m-tab-sub">Offline GGUF · llama_cpp</span>
+          <button type="button" class="model-tab-btn on" id="btn-tab-gemini">
+            <span class="m-tab-title">GEMINI</span>
+            <span class="m-tab-sub">2.5 Flash-Lite · Cloud</span>
           </button>
           <button type="button" class="model-tab-btn" id="btn-tab-groq">
             <span class="m-tab-title">GROQ CLOUD</span>
             <span class="m-tab-sub">High Speed · Cloud API</span>
           </button>
+          <button type="button" class="model-tab-btn" id="btn-tab-local">
+            <span class="m-tab-title">LOCAL MODEL</span>
+            <span class="m-tab-sub">Offline GGUF · llama_cpp</span>
+          </button>
         </div>
 
         <div class="model-settings-box">
+          <div id="box-gemini">
+            <div class="cfg">
+              <label>GEMINI MODEL</label>
+              <select id="sel-gemini-model" style="width:100%">
+                <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite — Fast</option>
+                <option value="gemini-2.5-flash">gemini-2.5-flash — Balanced</option>
+                <option value="gemini-2.5-pro">gemini-2.5-pro — Best</option>
+                <option value="custom">Custom model name…</option>
+              </select>
+            </div>
+            <div class="cfg hidden" id="row-custom-gemini">
+              <label>CUSTOM MODEL NAME</label>
+              <input type="text" id="inp-custom-gemini" placeholder="e.g. gemini-2.5-flash-lite">
+            </div>
+            <div class="cfg">
+              <label>GEMINI API KEY <span id="gemini-key-status" class="mini-tag" style="margin-left:6px">CHECKING…</span></label>
+              <input type="password" id="inp-gemini-key" placeholder="Enter GEMINI_API_KEY">
+            </div>
+            <div class="hint" style="margin-top:8px">Powers cognition, TTS and STT from the cloud — no local model load on the Pi. Get a key at aistudio.google.com/apikey.</div>
+          </div>
+
           <div id="box-groq" class="hidden">
             <div class="cfg">
               <label>GROQ MODEL</label>
               <select id="sel-groq-model" style="width:100%">
-                <option value="openai/gpt-oss-20b">gpt-oss-20b (Default / Recommended)</option>
-                <option value="openai/gpt-oss-120b">gpt-oss-120b (High Capacity)</option>
-                <option value="custom">Custom Model Name…</option>
+                <option value="openai/gpt-oss-20b">gpt-oss-20b — Default</option>
+                <option value="openai/gpt-oss-120b">gpt-oss-120b — High capacity</option>
+                <option value="custom">Custom model name…</option>
               </select>
             </div>
             <div class="cfg hidden" id="row-custom-groq">
@@ -252,11 +282,11 @@ img.cam{width:100%;display:block;background:#000}
             </div>
             <div class="cfg">
               <label>GROQ API KEY <span id="groq-key-status" class="mini-tag" style="margin-left:6px">CHECKING…</span></label>
-              <input type="password" id="inp-groq-key" placeholder="Enter GROQ_API_KEY (leave blank if set in env)">
+              <input type="password" id="inp-groq-key" placeholder="Enter GROQ_API_KEY">
             </div>
           </div>
 
-          <div id="box-local">
+          <div id="box-local" class="hidden">
             <div class="cfg">
               <label>ACTIVE LOCAL GGUF</label>
               <div style="font-family:var(--font-m);font-size:0.72rem;color:var(--blue-ice);overflow-wrap:anywhere" id="lbl-local-file">models/model.gguf</div>
@@ -422,7 +452,7 @@ const DEMO = location.protocol === 'file:';
 const DEMO_STATE = {
   mood: 'playful', emotion: 'curious', speaking: false,
   speech: 'Rain on the windows, jazz on the speaker. Good evening to be inside.',
-  model: {provider: 'local', name: 'model.gguf', use_groq: false, groq_model: 'openai/gpt-oss-20b', local_model: 'model.gguf', has_groq_key: true},
+  model: {provider: 'gemini', name: 'gemini-2.5-flash-lite', use_gemini: true, gemini_model: 'gemini-2.5-flash-lite', has_gemini_key: true, use_groq: false, groq_model: 'openai/gpt-oss-20b', local_model: 'model.gguf', has_groq_key: true},
   net: {hostname: 'karma', ips: ['192.168.1.42'], dash_port: 8080, dash_url: 'http://192.168.1.42:8080'},
   telemetry: {cpu_pct: 23.4, cpu_temp_c: 48.5, throttled: 'clean', mem_used_pct: 41.0,
     disk_used_pct: 62.0, load_1: 0.82, uptime_s: 3723,
@@ -515,24 +545,29 @@ function renderState(s) {
   $('last-speech').textContent = s.speech || '–';
 
   const m = s.model || {};
-  const isGroq = m.provider === 'groq' || m.use_groq === true;
+  const provider = (m.provider || (m.use_gemini ? 'gemini' : (m.use_groq ? 'groq' : 'local'))).toLowerCase();
+  const isGemini = provider === 'gemini';
+  const isGroq = provider === 'groq';
+  const modelName = isGemini ? (m.gemini_model || 'gemini-2.5-flash-lite')
+    : (isGroq ? (m.groq_model || 'cloud') : (m.local_model || 'llama_cpp'));
   const pill = $('h-model-pill');
   if (pill) {
     pill.classList.toggle('is-groq', isGroq);
-    $('h-model-tag').textContent = isGroq ? 'GROQ' : 'LOCAL';
-    $('h-model-name').textContent = isGroq ? (m.groq_model || 'cloud') : (m.local_model || 'llama_cpp');
+    pill.classList.toggle('is-gemini', isGemini);
+    $('h-model-tag').textContent = isGemini ? 'GEMINI' : (isGroq ? 'GROQ' : 'LOCAL');
+    $('h-model-name').textContent = modelName;
   }
   const badge = $('model-active-badge');
   if (badge) {
-    badge.textContent = isGroq ? `GROQ · ${m.groq_model || 'cloud'}` : `LOCAL · ${m.local_model || 'llama_cpp'}`;
-    badge.style.color = isGroq ? '#fde047' : 'var(--blue-ice)';
+    badge.textContent = `${provider.toUpperCase()} · ${modelName}`;
+    badge.style.color = isGemini ? '#4ade80' : (isGroq ? '#fde047' : 'var(--blue-ice)');
   }
 
   const t = s.telemetry || {};
   const llm = t.llm || {};
   const cells = [
     ['Mood', esc(s.emotion || s.mood || '–')],
-    ['Engine', esc(isGroq ? 'GROQ (' + (m.groq_model || 'cloud') + ')' : 'LOCAL (GGUF)')],
+    ['Engine', esc(provider.toUpperCase() + ' (' + modelName + ')')],
     ['CPU', t.cpu_pct == null ? '–' : t.cpu_pct + '%'],
     ['Temp', t.cpu_temp_c == null ? '–' : t.cpu_temp_c + '°C'],
     ['Throttled', esc(t.throttled || '–')],
@@ -981,70 +1016,94 @@ $('cfg-save').onclick = async () => {
 };
 
 // ---- model switcher ----
-let currentProvider = 'local';
+let currentProvider = 'gemini';
 function selectProviderTab(provider) {
   currentProvider = provider;
+  const isGemini = provider === 'gemini';
   const isGroq = provider === 'groq';
-  $('btn-tab-local').classList.toggle('on', !isGroq);
+  const isLocal = provider === 'local';
+  $('btn-tab-gemini').classList.toggle('on', isGemini);
   $('btn-tab-groq').classList.toggle('on', isGroq);
-  $('box-local').classList.toggle('hidden', isGroq);
+  $('btn-tab-local').classList.toggle('on', isLocal);
+  $('box-gemini').classList.toggle('hidden', !isGemini);
   $('box-groq').classList.toggle('hidden', !isGroq);
+  $('box-local').classList.toggle('hidden', !isLocal);
 }
 
-$('btn-tab-local').onclick = () => selectProviderTab('local');
+$('btn-tab-gemini').onclick = () => selectProviderTab('gemini');
 $('btn-tab-groq').onclick = () => selectProviderTab('groq');
+$('btn-tab-local').onclick = () => selectProviderTab('local');
 
 $('sel-groq-model').onchange = () => {
   const isCustom = $('sel-groq-model').value === 'custom';
   $('row-custom-groq').classList.toggle('hidden', !isCustom);
 };
+$('sel-gemini-model').onchange = () => {
+  const isCustom = $('sel-gemini-model').value === 'custom';
+  $('row-custom-gemini').classList.toggle('hidden', !isCustom);
+};
+
+function syncSelect(selectId, customRowId, customInputId, value) {
+  const sel = $(selectId);
+  const matched = Array.from(sel.options).some(o => o.value === value);
+  if (matched) {
+    sel.value = value;
+    $(customRowId).classList.add('hidden');
+  } else {
+    sel.value = 'custom';
+    $(customInputId).value = value || '';
+    $(customRowId).classList.remove('hidden');
+  }
+}
+
+function setKeyBadge(id, hasKey) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = hasKey ? 'KEY CONFIGURED' : 'NO KEY DETECTED';
+  el.style.color = hasKey ? '#4ade80' : 'var(--danger)';
+}
 
 async function loadModel() {
   if (DEMO) {
     const m = DEMO_STATE.model || {};
-    selectProviderTab(m.provider || 'local');
+    selectProviderTab(m.provider || 'gemini');
     $('lbl-local-file').textContent = m.local_model || 'model.gguf';
-    $('groq-key-status').textContent = m.has_groq_key ? 'KEY CONFIGURED' : 'NO KEY';
-    $('groq-key-status').style.color = m.has_groq_key ? '#4ade80' : 'var(--danger)';
+    setKeyBadge('gemini-key-status', m.has_gemini_key !== false);
+    setKeyBadge('groq-key-status', m.has_groq_key);
     return;
   }
   try {
     const d = await (await api('/api/model')).json();
-    currentProvider = d.provider || 'local';
+    currentProvider = d.provider || 'gemini';
     selectProviderTab(currentProvider);
     $('lbl-local-file').textContent = d.local_model || 'model.gguf';
-    const sel = $('sel-groq-model');
-    const matched = Array.from(sel.options).some(o => o.value === d.groq_model);
-    if (matched) {
-      sel.value = d.groq_model;
-      $('row-custom-groq').classList.add('hidden');
-    } else {
-      sel.value = 'custom';
-      $('inp-custom-groq').value = d.groq_model || '';
-      $('row-custom-groq').classList.remove('hidden');
-    }
-    const keyBadge = $('groq-key-status');
-    if (d.has_groq_key) {
-      keyBadge.textContent = 'KEY CONFIGURED';
-      keyBadge.style.color = '#4ade80';
-    } else {
-      keyBadge.textContent = 'NO KEY DETECTED';
-      keyBadge.style.color = 'var(--danger)';
-    }
+    syncSelect('sel-gemini-model', 'row-custom-gemini', 'inp-custom-gemini',
+      d.gemini_model || 'gemini-2.5-flash-lite');
+    syncSelect('sel-groq-model', 'row-custom-groq', 'inp-custom-groq',
+      d.groq_model || 'openai/gpt-oss-20b');
+    setKeyBadge('gemini-key-status', d.has_gemini_key);
+    setKeyBadge('groq-key-status', d.has_groq_key);
   } catch (e) {}
 }
 
 async function applyModelSwitch(providerOverride) {
   const targetProvider = providerOverride || currentProvider;
+  let geminiModel = $('sel-gemini-model').value;
+  if (geminiModel === 'custom') {
+    geminiModel = ($('inp-custom-gemini').value || '').trim() || 'gemini-2.5-flash-lite';
+  }
   let groqModel = $('sel-groq-model').value;
   if (groqModel === 'custom') {
     groqModel = ($('inp-custom-groq').value || '').trim() || 'openai/gpt-oss-20b';
   }
-  const apiKey = ($('inp-groq-key').value || '').trim();
+  const geminiKey = ($('inp-gemini-key').value || '').trim();
+  const groqKey = ($('inp-groq-key').value || '').trim();
 
   if (DEMO) {
     DEMO_STATE.model.provider = targetProvider;
+    DEMO_STATE.model.use_gemini = (targetProvider === 'gemini');
     DEMO_STATE.model.use_groq = (targetProvider === 'groq');
+    if (targetProvider === 'gemini') DEMO_STATE.model.gemini_model = geminiModel;
     if (targetProvider === 'groq') DEMO_STATE.model.groq_model = groqModel;
     renderState(DEMO_STATE);
     selectProviderTab(targetProvider);
@@ -1055,9 +1114,12 @@ async function applyModelSwitch(providerOverride) {
   $('model-msg').textContent = 'Switching engine…';
   try {
     const body = {provider: targetProvider};
-    if (targetProvider === 'groq') {
+    if (targetProvider === 'gemini') {
+      body.gemini_model = geminiModel;
+      if (geminiKey) body.api_key = geminiKey;
+    } else if (targetProvider === 'groq') {
       body.groq_model = groqModel;
-      if (apiKey) body.api_key = apiKey;
+      if (groqKey) body.api_key = groqKey;
     }
     const r = await api('/api/model', {
       method: 'POST',
@@ -1067,6 +1129,7 @@ async function applyModelSwitch(providerOverride) {
     let d = {};
     try { d = await r.json(); } catch(_) { d = {}; }
     if (r.ok && d.ok !== false) {
+      $('inp-gemini-key').value = '';
       $('inp-groq-key').value = '';
       $('model-msg').textContent = `Switched to ${d.provider.toUpperCase()} (${d.active_model})` + (d.warning ? ` [Note: ${d.warning}]` : '');
       loadModel();
@@ -1082,8 +1145,9 @@ async function applyModelSwitch(providerOverride) {
 $('btn-apply-model').onclick = () => applyModelSwitch();
 
 $('h-quick-switch').onclick = () => {
-  const isGroq = lastState && lastState.model && lastState.model.provider === 'groq';
-  const next = isGroq ? 'local' : 'groq';
+  const current = lastState && lastState.model && lastState.model.provider;
+  const cycle = {gemini: 'groq', groq: 'local', local: 'gemini'};
+  const next = cycle[current] || 'gemini';
   selectProviderTab(next);
   applyModelSwitch(next);
 };

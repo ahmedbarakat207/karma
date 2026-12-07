@@ -25,6 +25,14 @@ def anyio_backend():
     return 'asyncio'
 
 
+@pytest.fixture(autouse=True)
+def _isolate_runtime_files(tmp_path, monkeypatch):
+    # Never let dashboard tests write the robot's real runtime overrides.
+    monkeypatch.setattr(dash, "CONFIG_OVERRIDES_FILE",
+                        str(tmp_path / "config_overrides.json"))
+    yield
+
+
 @pytest.fixture
 async def dash_server():
     port = 8899
@@ -209,7 +217,9 @@ async def test_api_config_with_groq_settings(authed):
         assert config.GROQ_MODEL == "openai/gpt-oss-120b"
 
 
-def test_switchable_engine_groq_fallback():
+def test_switchable_engine_groq_fallback(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     engine = create_switchable_engine(use_groq=True)
 
     # Mock GroqEngine that raises or returns empty
@@ -237,6 +247,8 @@ def test_switchable_engine_groq_fallback():
 
 
 def test_switchable_engine_local_fallback(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setenv("GROQ_API_KEY", "gsk_valid_key")
     engine = create_switchable_engine(use_groq=False)
     assert engine.active_provider == "local"
@@ -287,3 +299,63 @@ async def test_api_model_post_failure_does_not_persist(authed):
     assert config.USE_GROQ is True
 
 
+
+
+@pytest.mark.anyio
+async def test_api_model_gemini_get_and_switch(authed, monkeypatch):
+    session, base = authed
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_test_gemini_key")
+    monkeypatch.setattr(config, "USE_GEMINI", True)
+
+    async with session.get(base + "/api/model") as r:
+        assert r.status == 200
+        data = await r.json()
+        assert "gemini_model" in data
+        assert "available_gemini_models" in data
+        assert "has_gemini_key" in data
+        assert data["has_gemini_key"] is True
+        assert "gemini-2.5-flash-lite" in data["available_gemini_models"]
+        assert data["provider"] == "gemini"
+
+    mock_engine = MagicMock(spec=SwitchableEngine)
+    mock_engine.active_provider = "gemini"
+    dash.set_runtime(engine=mock_engine)
+
+    async with session.post(base + "/api/model", json={
+        "provider": "gemini",
+        "gemini_model": "gemini-2.5-flash-lite",
+        "api_key": "AIza_test_gemini_key",
+    }) as r:
+        assert r.status == 200
+        data = await r.json()
+        assert data["ok"] is True
+        assert data["provider"] == "gemini"
+        assert data["use_gemini"] is True
+        assert data["gemini_model"] == "gemini-2.5-flash-lite"
+        assert config.USE_GEMINI is True
+        assert config.GEMINI_MODEL == "gemini-2.5-flash-lite"
+        mock_engine.switch.assert_called_with(
+            "gemini", gemini_model="gemini-2.5-flash-lite")
+
+    async with session.get(base + "/api/state") as r:
+        assert r.status == 200
+        state = await r.json()
+        assert state["model"]["provider"] == "gemini"
+        assert state["model"]["use_gemini"] is True
+        assert state["model"]["gemini_model"] == "gemini-2.5-flash-lite"
+
+
+@pytest.mark.anyio
+async def test_api_model_accepts_use_gemini_flag(authed, monkeypatch):
+    session, base = authed
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_test_gemini_key")
+    mock_engine = MagicMock(spec=SwitchableEngine)
+    mock_engine.active_provider = "local"
+    dash.set_runtime(engine=mock_engine)
+
+    async with session.post(base + "/api/model", json={"use_gemini": True}) as r:
+        assert r.status == 200
+        data = await r.json()
+        assert data["provider"] == "gemini"
+        mock_engine.switch.assert_called_with(
+            "gemini", gemini_model=config.GEMINI_MODEL)

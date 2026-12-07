@@ -276,7 +276,9 @@ def interactive_chat(
 def main():
     parser = argparse.ArgumentParser(description="Karma Brain Interactive CLI")
     parser.add_argument("--model", "-m", type=str, default=get_default_model_path(), help="Path to .gguf model")
-    parser.add_argument("--groq", "-g", action="store_true", help="Use Groq cloud API instead of local GGUF")
+    parser.add_argument("--gemini", action="store_true", help="Use Gemini cloud API (gemini-2.5-flash-lite) instead of local GGUF")
+    parser.add_argument("--gemini-model", type=str, default=getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite"), help="Gemini model name")
+    parser.add_argument("--groq", "-g", action="store_true", help="Use Groq cloud API instead of Gemini/local GGUF")
     parser.add_argument("--groq-model", type=str, default=getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b"), help="Groq model name")
     parser.add_argument("--ctx-size", "-c", type=int, default=getattr(config, "CTX_SIZE", 4096), help="Context window")
     parser.add_argument("--threads", "-t", type=int, default=getattr(config, "N_THREADS", 4), help="CPU thread count")
@@ -302,7 +304,13 @@ def main():
         except Exception as e:
             config.log_debug(f"[chat] RAG init note: {e}")
 
-    if args.groq:
+    if args.gemini:
+        from src.cognition.engine import create_engine
+        print("=" * 65)
+        print(f"⚡ Karma Brain — Gemini Cloud Engine ({args.gemini_model})")
+        print("=" * 65)
+        llm = create_engine(use_gemini=True, gemini_model=args.gemini_model)
+    elif args.groq:
         from src.cognition.engine import create_engine
         print("=" * 65)
         print(f"⚡ Karma Brain — Groq Cloud Engine ({args.groq_model})")
@@ -312,7 +320,7 @@ def main():
         llm = load_engine(args.model, ctx_size=args.ctx_size, threads=args.threads)
 
     if args.validate:
-        if args.groq:
+        if args.gemini or args.groq:
             print("Validation suite runs with local GGUF engine.")
         else:
             run_validation(llm)

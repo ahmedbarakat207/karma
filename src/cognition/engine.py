@@ -469,19 +469,230 @@ class GroqEngine:
 
 
 
-class SwitchableEngine:
-    """A thread-safe engine wrapper that can dynamically switch between
-    LocalEngine (local GGUF) and GroqEngine (Groq cloud API) at runtime.
+_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+
+
+def _gemini_model_unavailable(err: str) -> bool:
+    """True when the API says the requested model no longer exists/is retired."""
+    msg = (err or "").lower()
+    return any(n in msg for n in (
+        "no longer available", "not found", "does not exist", "unsupported",
+        "not supported", "decommission", "shut down", "retired",
+        "invalid model", "unknown model", "404",
+    ))
+
+
+def _gemini_fallback_model(current: str) -> str:
+    return "" if str(current).strip() == _GEMINI_FALLBACK_MODEL else _GEMINI_FALLBACK_MODEL
+
+
+class GeminiEngine:
+    """Cognition via Google Gemini (default: gemini-3.5-flash-lite).
+
+    All inference happens in the cloud, so the Pi 4 only pays network
+    latency — no local model load, no CPU/thermal contention. Uses the
+    official ``google-genai`` SDK with single-attempt timeouts; the
+    SwitchableEngine falls back to Groq/local on any empty response.
     """
 
-    def __init__(self, use_groq: Optional[bool] = None, groq_model: Optional[str] = None):
+    def __init__(self, model_name: Optional[str] = None, api_key: Optional[str] = None):
+        self.model = (model_name or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
+        self.api_key = (api_key
+                        or os.environ.get("GEMINI_API_KEY", "")
+                        or os.environ.get("GOOGLE_API_KEY", "")).strip()
+        self.client = None
+        self._types = None
+        self.timeout = float(getattr(config, "GEMINI_TIMEOUT", 10.0))
+
+        if not self.api_key:
+            config.log_debug("[gemini] no GEMINI_API_KEY — engine returns empty (fast fallback)")
+            return
+
+        try:
+            from google import genai
+            from google.genai import types
+            self._types = types
+            http_options = types.HttpOptions(
+                api_version=getattr(config, "GEMINI_API_VERSION", "v1beta"),
+                timeout=int(self.timeout * 1000),
+            )
+            self.client = genai.Client(api_key=self.api_key, http_options=http_options)
+            config.log_debug(f"[llm] Gemini engine initialized with model: {self.model}")
+        except Exception as e:
+            config.log_debug(f"[llm] Gemini client init note: {e}")
+
+    def _has_key(self) -> bool:
+        if self.api_key and self.api_key.strip():
+            return True
+        env_key = (os.environ.get("GEMINI_API_KEY", "")
+                   or os.environ.get("GOOGLE_API_KEY", "")).strip()
+        if env_key:
+            self.api_key = env_key
+            return True
+        return False
+
+    @staticmethod
+    def _contents(user_prompt: str,
+                  history: Optional[List[Dict[str, str]]] = None) -> str:
+        if not history:
+            return user_prompt
+        lines: List[str] = []
+        for turn in history:
+            content = (turn.get("content") or "").strip()
+            if not content:
+                continue
+            role = turn.get("role", "user")
+            lines.append(f"{role}: {content}")
+        lines.append(f"user: {user_prompt}")
+        return "\n".join(lines)
+
+    def _config(self, system_prompt: str, max_tokens: int, temperature: float,
+                model: Optional[str] = None):
+        types = self._types
+        model = model or self.model
+        kwargs: Dict[str, Any] = dict(
+            system_instruction=system_prompt,
+            temperature=float(temperature),
+            top_p=getattr(config, "DEFAULT_TOP_P", 0.90),
+            max_output_tokens=max(1, int(max_tokens)),
+        )
+        # 2.5 Flash-Lite accepts thinking_budget=0; 3.x Lite rejects it (400),
+        # so only pin thinking off for the legacy model. 3.5 Lite is already
+        # low-latency without an override.
+        if str(model).startswith("gemini-2.5") and "lite" in str(model).lower():
+            try:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                pass
+        try:
+            return types.GenerateContentConfig(**kwargs)
+        except (TypeError, ValueError):
+            # Older SDKs / models without thinking support: drop the field.
+            kwargs.pop("thinking_config", None)
+            return types.GenerateContentConfig(**kwargs)
+
+    def chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
+             temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> str:
+        if not self.client or not self._has_key():
+            config.log_debug("[gemini] client not initialized (set GEMINI_API_KEY)")
+            return ""
+        t0 = time.time()
+        models = [self.model]
+        fallback = _gemini_fallback_model(self.model)
+        if fallback:
+            models.append(fallback)
+        for model in models:
+            try:
+                response = self.client.models.generate_content(
+                    model=model,
+                    contents=self._contents(user_prompt, history),
+                    config=self._config(system_prompt, max_tokens, temperature, model=model),
+                )
+                text = (getattr(response, "text", "") or "").strip()
+                self.model = model
+                try:
+                    from src.ui import telemetry as _telemetry
+                    usage = getattr(response, "usage_metadata", None)
+                    done = int(getattr(usage, "candidates_token_count", 0) or max(1, len(text) // 4))
+                    _telemetry.record_llm(time.time() - t0, time.time() - t0, done)
+                except Exception:
+                    pass
+                return clean_companion_reply(_strip_thinking(text).strip())
+            except Exception as e:
+                if _gemini_model_unavailable(str(e)) and model != models[-1]:
+                    config.log_debug(
+                        f"[gemini] {model} unavailable; retrying with {models[-1]}")
+                    continue
+                config.log_debug(f"[gemini] chat error: {e}")
+                return ""
+        return ""
+
+    def stream_chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
+                    temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> Generator[str, None, None]:
+        if not self.client or not self._has_key():
+            config.log_debug("[gemini] client not initialized (set GEMINI_API_KEY)")
+            return
+
+        _t0 = time.time()
+        _first = [0.0]
+        _count = [0]
+
+        def raw_tokens():
+            try:
+                stream = self.client.models.generate_content_stream(
+                    model=self.model,
+                    contents=self._contents(user_prompt, history),
+                    config=self._config(system_prompt, max_tokens, temperature),
+                )
+                for chunk in stream:
+                    text = getattr(chunk, "text", None)
+                    if text:
+                        if not _first[0]:
+                            _first[0] = time.time()
+                        _count[0] += 1
+                        yield text
+            except Exception as e:
+                config.log_debug(f"[gemini] stream error: {e}")
+                return
+
+        yield from _strip_thinking_from_stream(raw_tokens())
+        try:
+            from src.ui import telemetry as _telemetry
+            _telemetry.record_llm((_first[0] or time.time()) - _t0,
+                                  time.time() - _t0, max(1, _count[0]))
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        pass
+
+
+def _gemini_key_present() -> bool:
+    return bool((os.environ.get("GEMINI_API_KEY", "")
+                 or os.environ.get("GOOGLE_API_KEY", "")).strip())
+
+
+def _groq_key_present() -> bool:
+    return bool(os.environ.get("GROQ_API_KEY", "").strip())
+
+
+class SwitchableEngine:
+    """Thread-safe engine wrapper that switches between Gemini (primary),
+    Groq (cloud fallback) and LocalEngine (offline GGUF) at runtime.
+
+    The active provider is tried first; on an empty/failed response the
+    remaining cloud provider is tried, then local. Local is only loaded
+    when every cloud path fails, so a healthy Gemini key means zero local
+    model load on the Pi 4.
+    """
+
+    def __init__(self, use_groq: Optional[bool] = None, groq_model: Optional[str] = None,
+                 use_gemini: Optional[bool] = None, gemini_model: Optional[str] = None):
         self._lock = threading.RLock()
         self._local_engine: Optional[LocalEngine] = None
         self._groq_engine: Optional[GroqEngine] = None
+        self._gemini_engine: Optional[GeminiEngine] = None
+        # Explicit use_groq/use_gemini args win; auto-enable Gemini only when
+        # the caller gave no explicit provider (main.py does this), so legacy
+        # create_switchable_engine(use_groq=False) still means local-only.
+        if use_gemini is None:
+            init_gemini = getattr(config, "USE_GEMINI", False) and use_groq is None
+        else:
+            init_gemini = bool(use_gemini)
         init_groq = getattr(config, "USE_GROQ", False) if use_groq is None else bool(use_groq)
-        self._active_provider = "groq" if init_groq else "local"
+        if init_gemini and _gemini_key_present():
+            self._active_provider = "gemini"
+        elif init_groq and _groq_key_present():
+            self._active_provider = "groq"
+        elif init_groq:
+            self._active_provider = "groq"
+        elif init_gemini:
+            self._active_provider = "gemini"
+        else:
+            self._active_provider = "local"
         raw = groq_model or getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
         self._groq_model = f"openai/{raw}" if raw in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else raw
+        self._gemini_model = (gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
 
     @property
     def active_provider(self) -> str:
@@ -494,103 +705,141 @@ class SwitchableEngine:
             return self._active_provider == "groq"
 
     @property
+    def is_gemini(self) -> bool:
+        with self._lock:
+            return self._active_provider == "gemini"
+
+    @property
     def active_model_name(self) -> str:
         with self._lock:
+            if self._active_provider == "gemini":
+                return getattr(self._gemini_engine, "model",
+                               getattr(config, "GEMINI_MODEL", self._gemini_model))
             if self._active_provider == "groq":
                 return getattr(self._groq_engine, "model", getattr(config, "GROQ_MODEL", self._groq_model))
             return os.path.basename(getattr(config, "MODEL_PATH", "model.gguf") or "model.gguf")
 
-    def _get_engine(self, provider: str) -> Union[LocalEngine, GroqEngine]:
+    def _get_engine(self, provider: str) -> Union[LocalEngine, GroqEngine, GeminiEngine]:
+        if provider == "gemini":
+            if self._gemini_engine is None:
+                current_model = self._gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+                self._gemini_engine = GeminiEngine(model_name=current_model)
+            return self._gemini_engine
         if provider == "groq":
             if self._groq_engine is None:
                 current_model = self._groq_model or getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
                 self._groq_engine = GroqEngine(model_name=current_model)
             return self._groq_engine
-        else:
-            if self._local_engine is None:
-                self._local_engine = LocalEngine()
-            return self._local_engine
+        if self._local_engine is None:
+            self._local_engine = LocalEngine()
+        return self._local_engine
 
-    def switch(self, provider: str, groq_model: Optional[str] = None) -> None:
+    def warmup_gemini(self) -> None:
+        """Build the Gemini client ahead of the first turn (background-safe)."""
+        if not _gemini_key_present():
+            return
         with self._lock:
-            if provider not in ("groq", "local"):
+            if self._gemini_engine is None:
+                self._get_engine("gemini")
+
+    def _provider_order(self, active: str) -> List[str]:
+        order: List[str] = [active]
+        if "gemini" not in order and _gemini_key_present():
+            order.append("gemini")
+        if "groq" not in order and _groq_key_present():
+            order.append("groq")
+        if "local" not in order:
+            order.append("local")
+        return order
+
+    def switch(self, provider: str, groq_model: Optional[str] = None,
+               gemini_model: Optional[str] = None) -> None:
+        with self._lock:
+            if provider not in ("gemini", "groq", "local"):
                 raise ValueError(f"Invalid engine provider: {provider}")
+            if gemini_model:
+                self._gemini_model = gemini_model.strip()
+                config.GEMINI_MODEL = self._gemini_model
             if groq_model:
                 val = groq_model.strip()
                 normalized = f"openai/{val}" if val in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else val
                 self._groq_model = normalized
                 config.GROQ_MODEL = normalized
-            if provider == "groq":
+            if provider == "gemini":
+                target_model = self._gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+                if self._gemini_engine is None or getattr(self._gemini_engine, "model", "") != target_model:
+                    self._gemini_engine = GeminiEngine(model_name=target_model)
+            elif provider == "groq":
                 target_model = self._groq_model or getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
                 if self._groq_engine is None or getattr(self._groq_engine, "model", "") != target_model:
                     self._groq_engine = GroqEngine(model_name=target_model)
             elif provider == "local":
                 if self._local_engine is None:
                     self._local_engine = LocalEngine()
+            config.USE_GEMINI = (provider == "gemini")
             config.USE_GROQ = (provider == "groq")
             self._active_provider = provider
 
     def sync_with_config(self) -> None:
         with self._lock:
-            target_provider = "groq" if getattr(config, "USE_GROQ", False) else "local"
-            target_model = getattr(config, "GROQ_MODEL", self._groq_model)
-            if target_provider != self._active_provider or (target_provider == "groq" and getattr(self._groq_engine, "model", "") != target_model):
-                self.switch(target_provider, groq_model=target_model)
+            if getattr(config, "USE_GEMINI", False) and _gemini_key_present():
+                target_provider = "gemini"
+            elif getattr(config, "USE_GROQ", False):
+                target_provider = "groq"
+            else:
+                target_provider = "local"
+            target_gemini = getattr(config, "GEMINI_MODEL", self._gemini_model)
+            target_groq = getattr(config, "GROQ_MODEL", self._groq_model)
+            needs_switch = (
+                target_provider != self._active_provider
+                or (target_provider == "gemini" and getattr(self._gemini_engine, "model", "") != target_gemini)
+                or (target_provider == "groq" and getattr(self._groq_engine, "model", "") != target_groq)
+            )
+            if needs_switch:
+                self.switch(target_provider, groq_model=target_groq, gemini_model=target_gemini)
+
+    def _chat_once(self, provider: str, system_prompt: str, user_prompt: str,
+                   max_tokens: int, temperature: float,
+                   history: Optional[List[Dict[str, str]]]) -> str:
+        try:
+            with self._lock:
+                eng = self._get_engine(provider)
+        except Exception as eg_err:
+            config.log_debug(f"[SwitchableEngine] {provider} init failed: {eg_err}")
+            return ""
+        try:
+            return eng.chat(system_prompt, user_prompt, max_tokens=max_tokens,
+                            temperature=temperature, history=history) or ""
+        except Exception as e:
+            config.log_debug(f"[SwitchableEngine] {provider} chat exception: {e}")
+            return ""
 
     def chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
              temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> str:
         with self._lock:
-            provider = self._active_provider
-            try:
-                eng = self._get_engine(provider)
-            except Exception as eg_err:
-                eng = None
-                config.log_debug(f"[SwitchableEngine] {provider} init failed: {eg_err}")
-
-        res = ""
-        if eng is not None:
-            try:
-                res = eng.chat(system_prompt, user_prompt, max_tokens=max_tokens,
-                               temperature=temperature, history=history)
-            except Exception as e:
-                config.log_debug(f"[SwitchableEngine] {provider} chat exception: {e}")
-
-        # Fallback 1: if Groq is active and returned nothing or failed, try local
-        if (not res or not res.strip()) and provider == "groq":
-            print("[SwitchableEngine] Groq returned empty or failed; attempting fallback to local llama_cpp engine...", file=sys.stderr)
-            try:
-                with self._lock:
-                    local_eng = self._get_engine("local")
-                res = local_eng.chat(system_prompt, user_prompt, max_tokens=max_tokens,
-                                     temperature=temperature, history=history)
-            except Exception as e2:
-                print(f"[SwitchableEngine] local fallback also failed: {e2}", file=sys.stderr)
-
-        # Fallback 2: if Local is active and returned nothing or failed, try Groq
-        if (not res or not res.strip()) and provider == "local" and bool(os.environ.get("GROQ_API_KEY", "").strip()):
-            print("[SwitchableEngine] Local engine failed or returned empty; attempting fallback to Groq...", file=sys.stderr)
-            try:
-                with self._lock:
-                    groq_eng = self._get_engine("groq")
-                res = groq_eng.chat(system_prompt, user_prompt, max_tokens=max_tokens,
-                                    temperature=temperature, history=history)
-            except Exception as e3:
-                print(f"[SwitchableEngine] Groq fallback also failed: {e3}", file=sys.stderr)
-
-        return res
+            active = self._active_provider
+        for provider in self._provider_order(active):
+            res = self._chat_once(provider, system_prompt, user_prompt, max_tokens,
+                                  temperature, history)
+            if res and res.strip():
+                return res
+            if provider != active:
+                config.log_debug(f"[SwitchableEngine] fallback provider {provider} returned empty")
+        return ""
 
     def stream_chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
                     temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> Generator[str, None, None]:
         with self._lock:
-            provider = self._active_provider
+            active = self._active_provider
+        for provider in self._provider_order(active):
             try:
-                eng = self._get_engine(provider)
+                with self._lock:
+                    eng = self._get_engine(provider)
             except Exception as eg_err:
-                eng = None
                 config.log_debug(f"[SwitchableEngine] {provider} stream init failed: {eg_err}")
+                continue
 
-        yielded_any = False
-        if eng is not None:
+            yielded_any = False
             try:
                 for token in eng.stream_chat(system_prompt, user_prompt, max_tokens=max_tokens,
                                              temperature=temperature, history=history):
@@ -598,30 +847,10 @@ class SwitchableEngine:
                     yield token
             except Exception as e:
                 config.log_debug(f"[SwitchableEngine] {provider} stream exception: {e}")
-
-        # Fallback 1: if Groq stream yielded nothing, try local
-        if not yielded_any and provider == "groq":
-            print("[SwitchableEngine] Groq stream yielded nothing; attempting fallback to local llama_cpp engine...", file=sys.stderr)
-            try:
-                with self._lock:
-                    local_eng = self._get_engine("local")
-                for token in local_eng.stream_chat(system_prompt, user_prompt, max_tokens=max_tokens,
-                                                   temperature=temperature, history=history):
-                    yield token
-            except Exception as e2:
-                print(f"[SwitchableEngine] local stream fallback failed: {e2}", file=sys.stderr)
-
-        # Fallback 2: if Local stream yielded nothing, try Groq
-        if not yielded_any and provider == "local" and bool(os.environ.get("GROQ_API_KEY", "").strip()):
-            print("[SwitchableEngine] Local stream yielded nothing; attempting fallback to Groq...", file=sys.stderr)
-            try:
-                with self._lock:
-                    groq_eng = self._get_engine("groq")
-                for token in groq_eng.stream_chat(system_prompt, user_prompt, max_tokens=max_tokens,
-                                                  temperature=temperature, history=history):
-                    yield token
-            except Exception as e3:
-                print(f"[SwitchableEngine] Groq stream fallback failed: {e3}", file=sys.stderr)
+            if yielded_any:
+                return
+            if provider != active:
+                config.log_debug(f"[SwitchableEngine] fallback provider {provider} stream empty")
 
     def close(self) -> None:
         with self._lock:
@@ -637,17 +866,34 @@ class SwitchableEngine:
                 except Exception:
                     pass
                 self._groq_engine = None
+            if self._gemini_engine is not None:
+                try:
+                    self._gemini_engine.close()
+                except Exception:
+                    pass
+                self._gemini_engine = None
 
 
-def create_switchable_engine(use_groq: Optional[bool] = None, groq_model: Optional[str] = None) -> SwitchableEngine:
-    return SwitchableEngine(use_groq=use_groq, groq_model=groq_model)
+def create_switchable_engine(use_groq: Optional[bool] = None, groq_model: Optional[str] = None,
+                             use_gemini: Optional[bool] = None,
+                             gemini_model: Optional[str] = None) -> SwitchableEngine:
+    return SwitchableEngine(use_groq=use_groq, groq_model=groq_model,
+                            use_gemini=use_gemini, gemini_model=gemini_model)
 
 
 def create_engine(use_groq: Optional[bool] = None, model_name: Optional[str] = None,
-                  switchable: bool = False) -> Union[LocalEngine, GroqEngine, SwitchableEngine]:
+                  switchable: bool = False, use_gemini: Optional[bool] = None,
+                  gemini_model: Optional[str] = None) -> Union[LocalEngine, GroqEngine, GeminiEngine, SwitchableEngine]:
     if switchable:
-        return create_switchable_engine(use_groq=use_groq, groq_model=model_name)
+        return create_switchable_engine(use_groq=use_groq, groq_model=model_name,
+                                        use_gemini=use_gemini, gemini_model=gemini_model)
+    if use_gemini is None:
+        should_use_gemini = getattr(config, "USE_GEMINI", False) and use_groq is None
+    else:
+        should_use_gemini = bool(use_gemini)
     should_use_groq = getattr(config, "USE_GROQ", False) if use_groq is None else use_groq
+    if should_use_gemini:
+        return GeminiEngine(model_name=gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite"))
     if should_use_groq:
         model = model_name or getattr(config, "GROQ_MODEL", "gpt-oss-20b")
         return GroqEngine(model_name=model)

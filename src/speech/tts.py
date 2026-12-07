@@ -267,6 +267,9 @@ class TTSEngine:
         self._tts_cache: Dict[tuple, np.ndarray] = {}
         self._groq_tts_client = None
         self._groq_tts_warned = False
+        self._gemini_tts_client = None
+        self._gemini_tts_model = None
+        self._gemini_tts_warned = False
         # Terms-block backoff: once Groq returns model_terms_required, skip
         # cloud attempts for a while (each failed attempt costs ~1.5s of
         # network roundtrip before falling back to local anyway).
@@ -290,18 +293,24 @@ class TTSEngine:
         model_path = getattr(config, "KOKORO_MODEL_PATH", "")
         voices_path = getattr(config, "KOKORO_VOICES_PATH", "")
 
+        # When a cloud voice (Gemini/Groq) is configured, skip local model
+        # startup entirely: the Pi pays no load time or RAM until a cloud
+        # failure actually needs the offline fallback (both Piper and ONNX
+        # load lazily on first use).
+        cloud_tts = self._gemini_tts_available() or self._groq_tts_available()
         if str(getattr(config, "TTS_ENGINE", "kokoro")).lower() == "piper":
             # Piper is primary: skip the heavy Kokoro session build at
             # startup entirely (saves seconds + ~300MB RAM). It is still
             # built lazily via _ensure_onnx() if Piper ever falls back.
             # Preload the English Piper voice in the background so the
             # first reply doesn't pay the ~6s model load.
-            try:
-                threading.Thread(target=self._preload_piper, daemon=True,
-                                 name="piper_preload").start()
-            except Exception:
-                pass
-        else:
+            if not cloud_tts:
+                try:
+                    threading.Thread(target=self._preload_piper, daemon=True,
+                                     name="piper_preload").start()
+                except Exception:
+                    pass
+        elif not cloud_tts:
             self._ensure_onnx(model_path, voices_path)
 
         try:
@@ -819,6 +828,151 @@ class TTSEngine:
             config.log_debug(f"[speech] Groq TTS decode note: {e}")
             return None
 
+    def _gemini_tts_available(self) -> bool:
+        if not getattr(config, "TTS_USE_GEMINI", True):
+            return False
+        return bool((os.environ.get("GEMINI_API_KEY", "")
+                     or os.environ.get("GOOGLE_API_KEY", "")).strip())
+
+    def _get_gemini_tts_client(self):
+        if self._gemini_tts_client is not None:
+            return self._gemini_tts_client
+        try:
+            from google import genai
+            from google.genai import types
+            key = (os.environ.get("GEMINI_API_KEY", "")
+                   or os.environ.get("GOOGLE_API_KEY", "")).strip()
+            if not key:
+                return None
+            timeout = float(getattr(config, "GEMINI_TTS_TIMEOUT", 20.0))
+            self._gemini_tts_client = genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(timeout=int(timeout * 1000)),
+            )
+            return self._gemini_tts_client
+        except Exception as e:
+            config.log_debug(f"[speech] Gemini TTS client note: {e}")
+            return None
+
+    @staticmethod
+    def _gemini_pcm_to_float(data: bytes, mime_type: str = "") -> Optional[np.ndarray]:
+        """Decode Gemini TTS output (raw L16 PCM, usually 24kHz) to float32."""
+        try:
+            # Some responses may come back as a full WAV container.
+            if data[:4] == b"RIFF":
+                return TTSEngine._wav_bytes_to_float24k(data)
+            rate = int(getattr(config, "GEMINI_TTS_SAMPLE_RATE", 24000))
+            m = re.search(r"rate=(\d+)", mime_type or "")
+            if m:
+                rate = int(m.group(1))
+            arr = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+            if len(arr) == 0:
+                return None
+            return _normalize_audio(TTSEngine._resample_to_24k(arr, rate))
+        except Exception as e:
+            config.log_debug(f"[speech] Gemini TTS decode note: {e}")
+            return None
+
+    @staticmethod
+    def _gemini_model_unavailable(err: str) -> bool:
+        msg = (err or "").lower()
+        return any(n in msg for n in (
+            "not found", "does not exist", "unsupported", "not supported",
+            "not available", "no longer", "decommission", "shut down",
+            "retired", "invalid model", "unknown model", "404",
+        ))
+
+    def _gemini_tts_models(self) -> List[str]:
+        """Configured model first, then current GA + legacy TTS fallbacks."""
+        primary = getattr(config, "GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+        ordered: List[str] = []
+        cached = getattr(self, "_gemini_tts_model", None)
+        if cached:
+            ordered.append(cached)
+        for m in (primary, "gemini-3.8-flash-lite-tts",
+                  "gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"):
+            if m and m not in ordered:
+                ordered.append(m)
+        return ordered
+
+    def _synthesize_gemini(self, text: str, speed: float = 1.0) -> Optional[np.ndarray]:
+        """Cloud TTS via Gemini (multilingual, ~1s, no local CPU)."""
+        if not self._gemini_tts_available():
+            return None
+        client = self._get_gemini_tts_client()
+        if client is None:
+            return None
+        try:
+            from google.genai import types
+        except Exception as e:
+            config.log_debug(f"[speech] Gemini TTS SDK note: {e}")
+            return None
+
+        voice = getattr(config, "GEMINI_TTS_VOICE", "Kore")
+        limit = max(80, int(getattr(config, "GEMINI_TTS_MAX_CHARS", 500)))
+        chunks = self._chunk_for_groq(text, limit=limit)
+        t0 = time.time()
+        last_err = ""
+        for model in self._gemini_tts_models():
+            parts: List[np.ndarray] = []
+            try:
+                for chunk in chunks:
+                    if self.interrupt_event and self.interrupt_event.is_set():
+                        return None
+                    resp = client.models.generate_content(
+                        model=model,
+                        contents=chunk,
+                        config=types.GenerateContentConfig(
+                            response_modalities=["AUDIO"],
+                            speech_config=types.SpeechConfig(
+                                voice_config=types.VoiceConfig(
+                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                        voice_name=voice,
+                                    )
+                                )
+                            ),
+                        ),
+                    )
+                    cands = getattr(resp, "candidates", None) or []
+                    if not cands:
+                        return None
+                    content = getattr(cands[0], "content", None)
+                    rparts = getattr(content, "parts", None) or []
+                    for p in rparts:
+                        inline = getattr(p, "inline_data", None)
+                        data = getattr(inline, "data", None) if inline else None
+                        if not data:
+                            continue
+                        mime = getattr(inline, "mime_type", "") or ""
+                        arr = self._gemini_pcm_to_float(bytes(data), mime)
+                        if arr is not None and len(arr) > 0:
+                            parts.append(arr)
+                if not parts:
+                    return None
+                full = np.concatenate(parts).astype(np.float32) if len(parts) > 1 else parts[0]
+                self._gemini_tts_model = model
+                config.log_debug(
+                    f"[speech] Gemini TTS {len(full)} samples in "
+                    f"{time.time()-t0:.1f}s ({model}, {voice})"
+                )
+                return full
+            except Exception as e:
+                last_err = str(e)
+                if self._gemini_model_unavailable(last_err):
+                    config.log_debug(
+                        f"[speech] Gemini TTS model {model} unavailable: {last_err[:120]}"
+                    )
+                    continue
+                break
+        if last_err:
+            if not self._gemini_tts_warned:
+                self._gemini_tts_warned = True
+                low = last_err.lower()
+                if "not found" in low or "permission" in low or "not available" in low:
+                    print(f"[speech] Gemini TTS unavailable ({last_err[:80]}); using fallback voice.", file=sys.stderr)
+            config.log_debug(f"[speech] Gemini TTS error: {last_err}")
+        return None
+
     def _synthesize_groq(self, text: str, speed: float = 1.0) -> Optional[np.ndarray]:
         """Cloud TTS via Groq Orpheus (~1s vs ~28s local Kokoro on Pi 4)."""
         if not self._groq_tts_available():
@@ -923,7 +1077,17 @@ class TTSEngine:
                 gate = contextlib.nullcontext()
             with gate:
                 try:
-                    # Cloud first (~1s), local fallback (~28s on Pi 4).
+                    # Cloud first: Gemini TTS (~1s), then Groq Orpheus,
+                    # then local Piper/Kokoro fallback (offline).
+                    gemini_audio = self._synthesize_gemini(spoken, speed=speed)
+                    if gemini_audio is not None:
+                        try:
+                            if len(self._tts_cache) >= max(4, int(getattr(config, "TTS_CACHE_SIZE", 32))):
+                                self._tts_cache.pop(next(iter(self._tts_cache)))
+                            self._tts_cache[(spoken, round(float(speed), 2))] = gemini_audio.copy()
+                        except Exception:
+                            pass
+                        return gemini_audio
                     groq_audio = self._synthesize_groq(spoken, speed=speed)
                     if groq_audio is not None:
                         try:

@@ -1,6 +1,7 @@
 from src.cognition.engine import (
     LocalEngine,
     GroqEngine,
+    GeminiEngine,
     SwitchableEngine,
     create_engine,
     create_switchable_engine,

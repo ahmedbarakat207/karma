@@ -19,6 +19,14 @@ def anyio_backend():
     return 'asyncio'
 
 
+@pytest.fixture(autouse=True)
+def _isolate_runtime_files(tmp_path, monkeypatch):
+    # Keep test config writes out of the robot's real data directory.
+    monkeypatch.setattr(dash, "CONFIG_OVERRIDES_FILE",
+                        str(tmp_path / "config_overrides.json"))
+    yield
+
+
 @pytest.fixture
 async def dash_server(tmp_path):
     port = 8897

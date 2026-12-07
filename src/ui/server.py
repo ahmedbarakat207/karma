@@ -41,6 +41,23 @@ def _cached_net() -> Dict[str, Any]:
     return _net_cache
 
 
+def _has_gemini_key() -> bool:
+    return bool((os.environ.get("GEMINI_API_KEY", "")
+                 or os.environ.get("GOOGLE_API_KEY", "")).strip())
+
+
+def _configured_provider() -> str:
+    """Provider that config/keys actually resolve to (Gemini needs a key)."""
+    has_gemini = _has_gemini_key()
+    if getattr(config, "USE_GEMINI", False) and has_gemini:
+        return "gemini"
+    if getattr(config, "USE_GROQ", False):
+        return "groq"
+    if getattr(config, "USE_GEMINI", False):
+        return "gemini"
+    return "local"
+
+
 def _get_current_state_payload() -> Dict[str, Any]:
     active_code = internal_state.get_active_code()
     code_text = active_code[0] if active_code else None
@@ -63,11 +80,13 @@ def _get_current_state_payload() -> Dict[str, Any]:
     except Exception:
         _speech_ts = 0.0
 
-    is_groq = bool(getattr(config, "USE_GROQ", False))
-    provider = "groq" if is_groq else "local"
+    provider = _configured_provider()
+    is_gemini = provider == "gemini"
+    is_groq = provider == "groq"
     local_path = getattr(config, "MODEL_PATH", "models/model.gguf")
     local_file = os.path.basename(local_path) if local_path else "model.gguf"
-    active_name = getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b") if is_groq else local_file
+    active_name = (getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite") if is_gemini
+                   else (getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b") if is_groq else local_file))
 
     return {
         "type": "state_update",
@@ -89,6 +108,9 @@ def _get_current_state_payload() -> Dict[str, Any]:
         "model": {
             "provider": provider,
             "name": active_name,
+            "use_gemini": is_gemini,
+            "gemini_model": getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite"),
+            "has_gemini_key": _has_gemini_key(),
             "use_groq": is_groq,
             "groq_model": getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b"),
             "local_model": local_file,
@@ -537,6 +559,14 @@ EDITABLE_CONFIG: Dict[str, tuple] = {
     "THINK_INTERVAL_SECONDS": (int, 2, 120),
     "ENABLE_YOLO": (bool, None, None),
     "VAD_SILENCE_TIMEOUT": (float, 0.1, 2.0),
+    "USE_GEMINI": (bool, None, None),
+    "GEMINI_MODEL": (str, 1, 120),
+    "GEMINI_TIMEOUT": (float, 2.0, 30.0),
+    "STT_USE_GEMINI": (bool, None, None),
+    "GEMINI_STT_MODEL": (str, 1, 120),
+    "TTS_USE_GEMINI": (bool, None, None),
+    "GEMINI_TTS_MODEL": (str, 1, 120),
+    "GEMINI_TTS_VOICE": (str, 1, 40),
     "USE_GROQ": (bool, None, None),
     "GROQ_MODEL": (str, 1, 120),
     "STT_USE_GROQ": (bool, None, None),
@@ -1217,7 +1247,8 @@ async def _api_config_put(request: web.Request) -> web.Response:
         persist_overrides(current)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
-    if "USE_GROQ" in updated or "GROQ_MODEL" in updated:
+    if ("USE_GEMINI" in updated or "GEMINI_MODEL" in updated
+            or "USE_GROQ" in updated or "GROQ_MODEL" in updated):
         engine = _runtime.get("engine")
         if engine and hasattr(engine, "sync_with_config"):
             try:
@@ -1236,23 +1267,37 @@ AVAILABLE_GROQ_MODELS: List[str] = [
     "openai/gpt-oss-120b",
 ]
 
+# Gemini 2.5 Flash-Lite is the fast/cheap default for a Pi-hosted robot.
+AVAILABLE_GEMINI_MODELS: List[str] = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+]
+
 
 @require_auth
 async def _api_model_get(request: web.Request) -> web.Response:
-    is_groq = bool(getattr(config, "USE_GROQ", False))
-    provider = "groq" if is_groq else "local"
+    gemini_model = getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite")
     groq_model = getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
     local_path = getattr(config, "MODEL_PATH", "models/model.gguf")
     local_file = os.path.basename(local_path) if local_path else "model.gguf"
-    active_name = groq_model if is_groq else local_file
+    provider = _configured_provider()
+    active_name = gemini_model if provider == "gemini" else (
+        groq_model if provider == "groq" else local_file)
+    is_gemini = provider == "gemini"
+    is_groq = provider == "groq"
 
     return web.json_response({
         "provider": provider,
+        "use_gemini": is_gemini,
         "use_groq": is_groq,
         "active_model": active_name,
+        "gemini_model": gemini_model,
         "groq_model": groq_model,
         "local_model": local_file,
+        "has_gemini_key": _has_gemini_key(),
         "has_groq_key": bool(os.environ.get("GROQ_API_KEY")),
+        "available_gemini_models": AVAILABLE_GEMINI_MODELS,
         "available_groq_models": AVAILABLE_GROQ_MODELS,
     })
 
@@ -1268,23 +1313,21 @@ async def _api_model_post(request: web.Request) -> web.Response:
 
     provider = body.get("provider")
     if provider is None:
-        if "use_groq" in body:
+        if "use_gemini" in body:
+            provider = "gemini" if body.get("use_gemini") else (
+                "groq" if body.get("use_groq") else "local")
+        elif "use_groq" in body:
             provider = "groq" if body.get("use_groq") else "local"
         else:
-            return web.json_response({"error": "provider must be 'groq' or 'local'"}, status=400)
+            return web.json_response({"error": "provider must be 'gemini', 'groq' or 'local'"}, status=400)
     provider = str(provider).strip().lower()
-    if provider not in ("groq", "local"):
-        return web.json_response({"error": "provider must be 'groq' or 'local'"}, status=400)
+    if provider not in ("gemini", "groq", "local"):
+        return web.json_response({"error": "provider must be 'gemini', 'groq' or 'local'"}, status=400)
 
-    new_key = body.get("api_key")
-    if new_key is not None and isinstance(new_key, str) and new_key.strip():
-        os.environ["GROQ_API_KEY"] = new_key.strip()
-        # Persist to .env so restarts keep working (was memory-only before,
-        # so every reboot silently fell back to slow local + double latency).
-        # Never persist obvious test keys (pytest posts gsk_test_* at the
-        # real .env path and would brick the robot's real key).
+    def _persist_env_key(env_name: str, value: str) -> None:
+        """Persist an API key to .env (0600), skipping obvious test keys."""
         try:
-            if new_key.strip().startswith("gsk_test_"):
+            if value.startswith(("gsk_test_", "AIza_test_", "test_")):
                 raise ValueError("skip test key")
             env_path = os.path.join(config.BASE_DIR, ".env")
             lines: list = []
@@ -1296,13 +1339,13 @@ async def _api_model_post(request: web.Request) -> web.Response:
             seen = False
             for i, ln in enumerate(lines):
                 s = ln.strip()
-                if s.startswith("GROQ_API_KEY=") or s.startswith("export GROQ_API_KEY="):
-                    lines[i] = f"GROQ_API_KEY={new_key.strip()}\n"
+                if s.startswith(f"{env_name}=") or s.startswith(f"export {env_name}="):
+                    lines[i] = f"{env_name}={value}\n"
                     seen = True
             if not seen:
                 if lines and not lines[-1].endswith("\n"):
                     lines[-1] = lines[-1] + "\n"
-                lines.append(f"GROQ_API_KEY={new_key.strip()}\n")
+                lines.append(f"{env_name}={value}\n")
             with open(env_path, "w", encoding="utf-8") as f:
                 f.writelines(lines)
             try:
@@ -1310,7 +1353,23 @@ async def _api_model_post(request: web.Request) -> web.Response:
             except Exception:
                 pass
         except Exception as e:
-            config.log_debug(f"[dash] could not persist GROQ_API_KEY: {e}")
+            config.log_debug(f"[dash] could not persist {env_name}: {e}")
+
+    new_key = body.get("api_key")
+    if new_key is not None and isinstance(new_key, str) and new_key.strip():
+        if provider == "gemini":
+            os.environ["GEMINI_API_KEY"] = new_key.strip()
+            _persist_env_key("GEMINI_API_KEY", new_key.strip())
+        else:
+            os.environ["GROQ_API_KEY"] = new_key.strip()
+            _persist_env_key("GROQ_API_KEY", new_key.strip())
+
+    provider_warning = None
+    if provider == "gemini" and not (os.environ.get("GEMINI_API_KEY", "")
+                                     or os.environ.get("GOOGLE_API_KEY", "")).strip():
+        provider_warning = "No GEMINI_API_KEY set — Gemini will fall back to Groq/local."
+    elif provider == "groq" and not os.environ.get("GROQ_API_KEY", "").strip():
+        provider_warning = "No GROQ_API_KEY set — Groq will fall back to Gemini/local."
 
     target_groq_model = config.GROQ_MODEL
     raw_model = body.get("groq_model")
@@ -1318,19 +1377,30 @@ async def _api_model_post(request: web.Request) -> web.Response:
         val = raw_model.strip()
         target_groq_model = f"openai/{val}" if val in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else val
 
+    target_gemini_model = getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite")
+    raw_gemini = body.get("gemini_model")
+    if raw_gemini and isinstance(raw_gemini, str) and raw_gemini.strip():
+        target_gemini_model = raw_gemini.strip()
+
     engine = _runtime.get("engine")
     switch_warning = None
     if engine and hasattr(engine, "switch"):
         try:
             loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, functools.partial(engine.switch, provider, groq_model=target_groq_model))
+            if provider == "gemini":
+                switch_call = functools.partial(
+                    engine.switch, provider, gemini_model=target_gemini_model)
+            else:
+                switch_call = functools.partial(
+                    engine.switch, provider, groq_model=target_groq_model)
+            await loop.run_in_executor(None, switch_call)
         except Exception as e:
             switch_warning = str(e)
             config.log_debug(f"[dash] engine switch warning: {e}")
 
     if switch_warning:
         # Switch failed: do NOT persist broken config! Return error cleanly.
-        current_provider = getattr(engine, "active_provider", "groq" if config.USE_GROQ else "local")
+        current_provider = getattr(engine, "active_provider", provider)
         return web.json_response({
             "ok": False,
             "error": f"Failed to switch to {provider}: {switch_warning}",
@@ -1338,7 +1408,9 @@ async def _api_model_post(request: web.Request) -> web.Response:
             "provider": current_provider
         }, status=400)
 
+    config.GEMINI_MODEL = target_gemini_model
     config.GROQ_MODEL = target_groq_model
+    config.USE_GEMINI = (provider == "gemini")
     config.USE_GROQ = (provider == "groq")
 
     try:
@@ -1348,22 +1420,33 @@ async def _api_model_post(request: web.Request) -> web.Response:
                 current = json.load(f)
         except Exception:
             pass
+        current["USE_GEMINI"] = config.USE_GEMINI
+        current["GEMINI_MODEL"] = config.GEMINI_MODEL
         current["USE_GROQ"] = config.USE_GROQ
         current["GROQ_MODEL"] = config.GROQ_MODEL
         persist_overrides(current)
     except Exception as e:
         config.log_debug(f"[dash] error saving config overrides: {e}")
 
-    active_label = config.GROQ_MODEL if provider == "groq" else "local llama_cpp"
+    if provider == "gemini":
+        active_label = config.GEMINI_MODEL
+    elif provider == "groq":
+        active_label = config.GROQ_MODEL
+    else:
+        active_label = "local llama_cpp"
     events.post("system", f"cognition engine switched to {provider.upper()} ({active_label})")
     broadcast_state_threadsafe()
 
     return web.json_response({
         "ok": True,
         "provider": provider,
+        "use_gemini": config.USE_GEMINI,
+        "gemini_model": config.GEMINI_MODEL,
         "use_groq": config.USE_GROQ,
         "groq_model": config.GROQ_MODEL,
         "active_model": active_label,
+        "warning": provider_warning,
+        "has_gemini_key": _has_gemini_key(),
         "has_groq_key": bool(os.environ.get("GROQ_API_KEY")),
     })
 

@@ -175,6 +175,22 @@ _raw_groq = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_MODEL = f"openai/{_raw_groq}" if _raw_groq in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else _raw_groq
 # Single-attempt cloud timeout (was 10s x2 attempts = 20s worst case).
 GROQ_TIMEOUT = float(os.environ.get("GROQ_TIMEOUT", "8.0"))
+
+# ── Google Gemini (primary cloud provider) ────────────────────────────────
+# Gemini 3.5 Flash-Lite keeps all heavy inference in the cloud, so the Pi 4
+# only streams mic audio and plays back the result — no local LLM/STT/TTS
+# model load, no CPU burn. Gemini also provides TTS and STT, keeping the
+# whole voice loop on one fast API. Groq/local remain automatic fallbacks.
+# (2.5 Flash-Lite is legacy and now returns 404 for new API keys; the engine
+# automatically retries with 3.5 Flash-Lite when that happens.)
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY")
+                  or os.environ.get("GOOGLE_API_KEY") or "").strip()
+USE_GEMINI = _env_bool("USE_GEMINI", True)
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+# The v1 endpoint does not expose the newest TTS/Lite models; v1beta does.
+GEMINI_API_VERSION = os.environ.get("GEMINI_API_VERSION", "v1beta").strip()
+# Single-attempt cloud timeout; fallbacks kick in immediately on failure.
+GEMINI_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "10.0"))
 # Native LCD resolution. The 7" panel on this unit is 1024x600 — the old
 # 800x480 assumptions left console content cut off on the right/bottom.
 # UI_WIDTH/UI_HEIGHT are the *design* resolution (logical canvas). The
@@ -199,7 +215,7 @@ def log_debug(*args, **kwargs) -> None:
 
 
 def apply_cli_args(argv=None) -> None:
-    global DEBUG, SHOW_VISION_WINDOW, LOG_VISION_TO_CONSOLE, FULLSCREEN_FACE, USE_GROQ, GROQ_MODEL
+    global DEBUG, SHOW_VISION_WINDOW, LOG_VISION_TO_CONSOLE, FULLSCREEN_FACE, USE_GROQ, GROQ_MODEL, USE_GEMINI, GEMINI_MODEL
     if argv is None:
         argv = sys.argv[1:]
 
@@ -221,15 +237,24 @@ def apply_cli_args(argv=None) -> None:
             USE_ELECTRON = False
         elif clean in ("--electron", "-e"):
             USE_ELECTRON = True
+        elif clean == "--gemini":
+            USE_GEMINI = True
+            GEMINI_MODEL = "gemini-3.5-flash-lite"
+        elif clean.startswith("--gemini=") or clean.startswith("--gemini-model="):
+            USE_GEMINI = True
+            GEMINI_MODEL = arg.split("=", 1)[1].strip()
         elif clean in ("--groq", "-g"):
             USE_GROQ = True
+            USE_GEMINI = False
             GROQ_MODEL = "openai/gpt-oss-20b"
         elif clean.startswith("--groq="):
             USE_GROQ = True
+            USE_GEMINI = False
             val = arg.split("=", 1)[1].strip()
             GROQ_MODEL = f"openai/{val}" if val in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else val
         elif clean.startswith("--groq-model="):
             USE_GROQ = True
+            USE_GEMINI = False
             val = arg.split("=", 1)[1].strip()
             GROQ_MODEL = f"openai/{val}" if val in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else val
 
@@ -278,6 +303,12 @@ WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "")
 STT_USE_GROQ = _env_bool("STT_USE_GROQ", True)
 GROQ_STT_MODEL = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 GROQ_STT_TIMEOUT = float(os.environ.get("GROQ_STT_TIMEOUT", "8.0"))
+# Gemini STT is primary when a Gemini key is set: audio is uploaded and
+# transcribed by the same fast model family used for cognition, so the Pi
+# runs no local Whisper weights. Legacy 2.5 IDs fall back to 3.5 automatically.
+STT_USE_GEMINI = _env_bool("STT_USE_GEMINI", True)
+GEMINI_STT_MODEL = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_STT_TIMEOUT = float(os.environ.get("GEMINI_STT_TIMEOUT", "10.0"))
 SILERO_VAD_MODEL_PATH = os.environ.get("SILERO_VAD_MODEL_PATH", os.path.join(MODELS_DIR, "silero_vad.jit"))
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 512
@@ -319,6 +350,16 @@ GROQ_TTS_MODEL_AR = os.environ.get("GROQ_TTS_MODEL_AR", "canopylabs/orpheus-arab
 GROQ_TTS_VOICE_EN = os.environ.get("GROQ_TTS_VOICE_EN", "troy")
 GROQ_TTS_VOICE_AR = os.environ.get("GROQ_TTS_VOICE_AR", "hannah")
 GROQ_TTS_TIMEOUT = float(os.environ.get("GROQ_TTS_TIMEOUT", "8.0"))
+# Gemini TTS (primary): ~1s cloud synthesis, multilingual (English/Arabic are
+# auto-detected from the text). Gemini 3.8 Flash-Lite TTS is the current GA
+# low-latency voice model (the 2.5 preview TTS was retired in late 2026);
+# pick a prebuilt voice like Kore, Puck, Charon, Aoede, Fenrir.
+TTS_USE_GEMINI = _env_bool("TTS_USE_GEMINI", True)
+GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts").strip()
+GEMINI_TTS_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Kore").strip()
+GEMINI_TTS_SAMPLE_RATE = int(os.environ.get("GEMINI_TTS_SAMPLE_RATE", "24000"))
+GEMINI_TTS_TIMEOUT = float(os.environ.get("GEMINI_TTS_TIMEOUT", "20.0"))
+GEMINI_TTS_MAX_CHARS = int(os.environ.get("GEMINI_TTS_MAX_CHARS", "500"))
 # In-memory synth cache (repeated greetings etc. skip synthesis entirely).
 TTS_CACHE_SIZE = int(os.environ.get("TTS_CACHE_SIZE", "32"))
 

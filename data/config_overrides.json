@@ -1,4 +1,0 @@
-{
-  "USE_GROQ": true,
-  "GROQ_MODEL": "openai/gpt-oss-120b"
-}

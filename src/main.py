@@ -57,6 +57,31 @@ def cognition_loop(memory, engine, stop_event, tts, store, embedder, speaking_ev
             time.sleep(0.5)
 
 
+def _warm_cloud_clients(engine, tts) -> None:
+    """Pre-import the Gemini SDK and open its clients in the background.
+
+    Importing ``google.genai`` costs ~2-3s on a Pi 4 the first time. Doing it
+    on the first user utterance adds that to the first reply; warming it here
+    means the very first turn is already cloud-fast. Failures are non-fatal.
+    """
+    try:
+        from src.audio.pipeline import _gemini_stt_available, _get_gemini_stt_client
+        if _gemini_stt_available():
+            _get_gemini_stt_client()
+    except Exception as e:
+        config.log_debug(f"[main] Gemini STT warmup note: {e}")
+    try:
+        if tts is not None and getattr(tts, "_gemini_tts_available", lambda: False)():
+            tts._get_gemini_tts_client()
+    except Exception as e:
+        config.log_debug(f"[main] Gemini TTS warmup note: {e}")
+    try:
+        if engine is not None and hasattr(engine, "warmup_gemini"):
+            engine.warmup_gemini()
+    except Exception as e:
+        config.log_debug(f"[main] Gemini LLM warmup note: {e}")
+
+
 def main():
     config.apply_cli_args()
 
@@ -138,9 +163,13 @@ def main():
 
     engine = None
     try:
-        engine_name = f"Groq ({getattr(config, 'GROQ_MODEL', 'gpt-oss-20b')})" if getattr(config, "USE_GROQ", False) else "local llama_cpp"
-        config.log_debug(f"[main] loading LLM engine: {engine_name}...")
+        config.log_debug("[main] loading LLM engine...")
         engine = create_switchable_engine()
+        try:
+            config.log_debug(f"[main] LLM active: {engine.active_provider} "
+                             f"({engine.active_model_name})")
+        except Exception:
+            pass
     except Exception as e:
         config.log_debug(f"[main] engine load note: {e}")
 
@@ -196,6 +225,14 @@ def main():
             pass
     except Exception as e:
         config.log_debug(f"[main] TTS load note: {e}")
+
+    # Warm the Gemini SDK/clients off the startup path so the first reply
+    # doesn't pay the one-time ~2-3s import + client construction cost.
+    try:
+        threading.Thread(target=_warm_cloud_clients, args=(engine, tts),
+                         daemon=True, name="cloud_warmup").start()
+    except Exception:
+        pass
 
 
     def do_sleep():
@@ -298,8 +335,16 @@ def main():
     for t in threads:
         t.start()
 
-    groq_note = f" [Groq: {getattr(config, 'GROQ_MODEL', 'gpt-oss-20b')}]" if getattr(config, "USE_GROQ", False) else ""
-    print(f"Karma running{groq_note}. Press Ctrl+D to exit.")
+    try:
+        _prov = getattr(engine, "active_provider", None) if engine is not None else None
+        _name = getattr(engine, "active_model_name", "") if engine is not None else ""
+    except Exception:
+        _prov, _name = None, ""
+    if _prov in ("gemini", "groq"):
+        cloud_note = f" [{_prov.capitalize()}: {_name}]"
+    else:
+        cloud_note = ""
+    print(f"Karma running{cloud_note}. Press Ctrl+D to exit.")
 
     while not stop_event.is_set():
         try:

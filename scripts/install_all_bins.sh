@@ -38,7 +38,7 @@ python3 -m pip install --only-binary=:all: --prefer-binary --upgrade pip setupto
 python3 -c "import numpy" 2>/dev/null || \
     python3 -m pip install --only-binary=:all: --prefer-binary --force-reinstall numpy
 
-bin_install "web/server" requests aiohttp fastapi uvicorn pydantic huggingface_hub groq
+bin_install "web/server" requests aiohttp fastapi uvicorn pydantic huggingface_hub groq google-genai
 bin_install "torch-cpu" torch torchvision torchaudio \
     --index-url https://download.pytorch.org/whl/cpu
 bin_install "audio" sounddevice soundfile faster-whisper onnxruntime silero-vad
@@ -59,7 +59,7 @@ echo "  python3 -m venv --system-site-packages .venv  (or reuse setup.sh)"
 
 echo ""
 echo "=== VERIFY (import smoke test) ==="
-for mod in numpy torch sounddevice faster_whisper onnxruntime kokoro misaki sentence_transformers ultralytics mediapipe llama_cpp markitdown groq fastapi cv2; do
+for mod in numpy torch sounddevice faster_whisper onnxruntime kokoro misaki sentence_transformers ultralytics mediapipe llama_cpp markitdown groq google.genai fastapi cv2; do
     if python3 -c "import $mod" 2>/dev/null; then echo "  OK   $mod"; else echo "  MISS $mod"; fi
 done
 

@@ -2,6 +2,7 @@
 import io
 import os
 import queue
+import re
 import time
 import warnings
 import wave
@@ -137,6 +138,120 @@ def transcribe_via_groq(audio_np: np.ndarray) -> Optional[str]:
     return None
 
 
+# Reused Gemini client (same rationale as the Groq client above).
+_gemini_stt_client = None
+
+
+def _gemini_stt_available() -> bool:
+    if not getattr(config, "STT_USE_GEMINI", True):
+        return False
+    return bool((os.environ.get("GEMINI_API_KEY", "")
+                 or os.environ.get("GOOGLE_API_KEY", "")).strip())
+
+
+def _cloud_stt_available() -> bool:
+    return _gemini_stt_available() or _groq_stt_available()
+
+
+def _get_gemini_stt_client():
+    global _gemini_stt_client
+    if _gemini_stt_client is not None:
+        return _gemini_stt_client
+    try:
+        from google import genai
+        from google.genai import types
+        key = (os.environ.get("GEMINI_API_KEY", "")
+               or os.environ.get("GOOGLE_API_KEY", "")).strip()
+        timeout = float(getattr(config, "GEMINI_STT_TIMEOUT", 10.0))
+        _gemini_stt_client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(timeout=int(timeout * 1000)),
+        )
+        return _gemini_stt_client
+    except Exception as e:
+        config.log_debug(f"[audio] Gemini STT client note: {e}")
+        return None
+
+
+_TRANSCRIPT_PREFIX_RE = re.compile(
+    r"^(?:transcript(?:ion)?|text|spoken text|audio)\s*[:：]\s*", re.IGNORECASE)
+
+
+def _clean_gemini_transcript(text: str) -> str:
+    """Strip labels/quotes/fences Gemini sometimes wraps around a transcript."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    # Remove ```...``` fences (with optional language tag).
+    text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    text = _TRANSCRIPT_PREFIX_RE.sub("", text.strip())
+    text = text.strip().strip('"').strip("'").strip()
+    # Keep the first non-empty line if the model appended commentary.
+    if "\n" in text:
+        first = text.splitlines()[0].strip()
+        if first:
+            text = first
+    return text
+
+
+def transcribe_via_gemini(audio_np: np.ndarray) -> Optional[str]:
+    """Cloud STT via Gemini (audio understanding). Fast, no local Whisper.
+
+    The same Flash-Lite family used for cognition transcribes the mic clip,
+    so the Pi pays only upload latency and zero local CPU.
+    """
+    if len(audio_np) == 0 or not _gemini_stt_available():
+        return None
+    try:
+        wav = audio_to_wav_bytes(
+            np.ascontiguousarray(audio_np.astype(np.float32))
+            if audio_np.dtype != np.float32 else audio_np
+        )
+        client = _get_gemini_stt_client()
+        if client is None:
+            return None
+        from google.genai import types
+        model = getattr(config, "GEMINI_STT_MODEL", "gemini-2.5-flash-lite")
+        lang = (getattr(config, "WHISPER_LANGUAGE", "") or "").strip()
+        prompt = (
+            "Transcribe the speech in this audio exactly as spoken. "
+            "Return only the transcript text, with no quotes, labels, or commentary. "
+            "If there is no intelligible speech, return an empty string."
+        )
+        if lang:
+            prompt += f" The spoken language code is {lang}."
+        part = types.Part.from_bytes(data=wav, mime_type="audio/wav")
+        cfg_kwargs: dict = {
+            "temperature": 0.0,
+            "max_output_tokens": 512,
+        }
+        # Flash-Lite supports thinking; pin it off so transcription returns in
+        # one shot instead of paying hidden reasoning latency.
+        if "lite" in str(model).lower():
+            try:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                pass
+        try:
+            gen_config = types.GenerateContentConfig(**cfg_kwargs)
+        except (TypeError, ValueError):
+            cfg_kwargs.pop("thinking_config", None)
+            gen_config = types.GenerateContentConfig(**cfg_kwargs)
+        resp = client.models.generate_content(
+            model=model,
+            contents=[prompt, part],
+            config=gen_config,
+        )
+        text = _clean_gemini_transcript(getattr(resp, "text", "") or "")
+        if is_valid_transcript(text):
+            config.log_debug(f"[audio] Gemini STT: '{text[:60]}'")
+            return text
+    except Exception as e:
+        config.log_debug(f"[audio] Gemini STT note: {e}")
+    return None
+
+
 def transcribe_local(audio_np: np.ndarray, local_whisper) -> Optional[str]:
     if not local_whisper or len(audio_np) == 0:
         return None
@@ -178,7 +293,10 @@ def transcribe_local(audio_np: np.ndarray, local_whisper) -> Optional[str]:
 def transcribe_audio(audio_np: np.ndarray, local_whisper) -> Optional[str]:
     if len(audio_np) == 0:
         return None
-    # Cloud first (fast + light), local tiny fallback (offline).
+    # Gemini first (fast + light), then Groq, then local tiny (offline).
+    text = transcribe_via_gemini(audio_np)
+    if text:
+        return text
     text = transcribe_via_groq(audio_np)
     if text:
         return text
@@ -193,11 +311,23 @@ class AudioPipeline:
         self.speaking_event = speaking_event
         self.interrupt_event = interrupt_event
         self.local_whisper = None
+        self._local_whisper_tried = False
 
-        # Local fallback STT (offline). Cloud Groq is primary when keyed,
-        # so local is best-effort only — never let it crash the audio loop.
-        # Lighter default tiny.en (~75MB, English-only, no lang-detect) is
-        # ~2x faster than multilingual tiny on Pi 4 CPU.
+        # Load local Whisper only when no cloud STT is configured. With a
+        # Gemini/Groq key the Pi skips the ~75MB model load entirely and
+        # stays light; if cloud STT later fails we lazily load it on demand.
+        if not _cloud_stt_available():
+            self._load_local_whisper()
+
+    def _load_local_whisper(self) -> None:
+        """Best-effort local fallback STT (offline), never fatal to the loop.
+
+        Lighter default tiny.en (~75MB, English-only, no lang-detect) is
+        ~2x faster than multilingual tiny on Pi 4 CPU.
+        """
+        if self._local_whisper_tried:
+            return
+        self._local_whisper_tried = True
         try:
             from faster_whisper import WhisperModel
             candidates: list = []
@@ -380,6 +510,13 @@ class AudioPipeline:
 
                                 if dur >= MIN_SPEECH_DURATION:
                                     text = transcribe_audio(full_audio, self.local_whisper)
+                                    if (not text and self.local_whisper is None
+                                            and not self._local_whisper_tried):
+                                        # Cloud STT failed/unconfigured: load
+                                        # local Whisper once, then retry.
+                                        self._load_local_whisper()
+                                        if self.local_whisper is not None:
+                                            text = transcribe_local(full_audio, self.local_whisper)
                                     if text:
                                         print(f"[audio] heard: '{text}'")
                                         from src.state import internal_state
