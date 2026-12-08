@@ -40,6 +40,7 @@ memory.db
 session.txt
 data/config_overrides.json
 data/.groq_tts_blocked_until
+data/.gemini_tts_cooldowns.json
 
 # Machine Learning Models & Weights
 *.pt

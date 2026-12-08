@@ -189,7 +189,7 @@ GROQ_TIMEOUT = float(os.environ.get("GROQ_TIMEOUT", "8.0"))
 GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY")
                   or os.environ.get("GOOGLE_API_KEY") or "").strip()
 USE_GEMINI = _env_bool("USE_GEMINI", True)
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
 # The v1 endpoint does not expose the newest TTS/Lite models; v1beta does.
 GEMINI_API_VERSION = os.environ.get("GEMINI_API_VERSION", "v1beta").strip()
 # Single-attempt cloud timeout; fallbacks kick in immediately on failure.
@@ -242,7 +242,7 @@ def apply_cli_args(argv=None) -> None:
             USE_ELECTRON = True
         elif clean == "--gemini":
             USE_GEMINI = True
-            GEMINI_MODEL = "gemini-3.5-flash-lite"
+            GEMINI_MODEL = "gemini-3.1-flash-lite"
         elif clean.startswith("--gemini=") or clean.startswith("--gemini-model="):
             USE_GEMINI = True
             GEMINI_MODEL = arg.split("=", 1)[1].strip()
@@ -310,16 +310,16 @@ GROQ_STT_TIMEOUT = float(os.environ.get("GROQ_STT_TIMEOUT", "8.0"))
 # transcribed by the same fast model family used for cognition, so the Pi
 # runs no local Whisper weights. Legacy 2.5 IDs fall back to 3.5 automatically.
 STT_USE_GEMINI = _env_bool("STT_USE_GEMINI", True)
-GEMINI_STT_MODEL = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_STT_MODEL = os.environ.get("GEMINI_STT_MODEL", "gemini-3.1-flash-lite").strip()
 GEMINI_STT_TIMEOUT = float(os.environ.get("GEMINI_STT_TIMEOUT", "15.0"))
 SILERO_VAD_MODEL_PATH = os.environ.get("SILERO_VAD_MODEL_PATH", os.path.join(MODELS_DIR, "silero_vad.jit"))
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 512
 MIN_TRANSCRIPT_CHARS = 3
 VAD_SPEECH_CONFIDENCE = float(os.environ.get("VAD_SPEECH_CONFIDENCE", "0.35"))
-VAD_SILENCE_TIMEOUT = float(os.environ.get("VAD_SILENCE_TIMEOUT", "0.65"))
+VAD_SILENCE_TIMEOUT = float(os.environ.get("VAD_SILENCE_TIMEOUT", "0.42"))
 VAD_POST_SPEECH_GRACE_MS = int(os.environ.get("VAD_POST_SPEECH_GRACE_MS", "200"))
-MIN_SPEECH_DURATION = float(os.environ.get("MIN_SPEECH_DURATION", "0.30"))
+MIN_SPEECH_DURATION = float(os.environ.get("MIN_SPEECH_DURATION", "0.25"))
 BARGE_IN_ENABLED = False
 BARGE_IN_VAD_CONFIDENCE = 0.70
 BARGE_IN_ENERGY_MULT = 3.5

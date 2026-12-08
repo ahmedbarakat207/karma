@@ -608,10 +608,16 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
                     collected: List[str] = []
                     tok_q: _queue.Queue = _queue.Queue()
 
+                    _wants_code = any(k in user_prompt.lower() for k in (
+                        "code", "python", "javascript", "function", "script", "sql",
+                        "html", "css", "bash", "c++", "كود", "بايثون", "برمجة",
+                    ))
+                    _turn_max_tokens = 220 if _wants_code else 110
+
                     def _feed():
                         try:
                             for tok in engine.stream_chat(
-                                sys_prompt, user_prompt, max_tokens=160, history=history
+                                sys_prompt, user_prompt, max_tokens=_turn_max_tokens, history=history
                             ):
                                 collected.append(tok)
                                 tok_q.put(tok)

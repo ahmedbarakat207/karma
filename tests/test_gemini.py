@@ -86,7 +86,7 @@ def test_switchable_prefers_gemini_when_keyed(monkeypatch):
     engine = SwitchableEngine(use_gemini=True)
     assert engine.active_provider == "gemini"
     assert engine.is_gemini
-    assert "gemini-3.5-flash-lite" in engine.active_model_name
+    assert "gemini-3.1-flash-lite" in engine.active_model_name
 
 
 def test_switchable_falls_back_gemini_to_groq(monkeypatch):
@@ -278,7 +278,7 @@ def test_apply_cli_args_gemini(monkeypatch):
     try:
         config.apply_cli_args(["--gemini"])
         assert config.USE_GEMINI is True
-        assert config.GEMINI_MODEL == "gemini-3.5-flash-lite"
+        assert config.GEMINI_MODEL == "gemini-3.1-flash-lite"
         config.apply_cli_args(["--gemini-model=gemini-3.5-flash"])
         assert config.USE_GEMINI is True
         assert config.GEMINI_MODEL == "gemini-3.5-flash"
@@ -324,8 +324,8 @@ def test_gemini_stream_falls_back_from_retired_model(monkeypatch):
 
     out = "".join(engine.stream_chat("sys", "hi"))
     assert out == "Hey friend!"
-    assert calls == ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
-    assert engine.model == "gemini-3.5-flash-lite"
+    assert calls == ["gemini-2.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert engine.model == "gemini-3.1-flash-lite"
 
 
 def test_gemini_engine_rebuilds_client_when_env_key_appears(monkeypatch):
@@ -360,7 +360,7 @@ def test_gemini_stt_uses_v1beta_and_minimal_thinking_and_fallback(monkeypatch):
 
     audio = np.zeros(1600, dtype=np.float32)
     assert pipeline.transcribe_via_gemini(audio) == "hello world"
-    assert [m for m, _ in calls] == ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
+    assert [m for m, _ in calls] == ["gemini-2.5-flash-lite", "gemini-3.1-flash-lite"]
     # 3.5 Flash-Lite must NOT receive thinking_budget=0 (400 INVALID_ARGUMENT).
     cfg_35 = calls[1][1]
     assert getattr(cfg_35.thinking_config, "thinking_budget", None) is None
@@ -438,7 +438,7 @@ def test_gemini_llm_transient_504_falls_back_without_mutating_model(monkeypatch)
     engine.client = client
 
     assert engine.chat("sys", "hi") == "Recovered reply!"
-    assert calls == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+    assert calls == ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
     # Transient error must NOT permanently overwrite the configured model.
     assert engine.model == "gemini-3.5-flash"
 

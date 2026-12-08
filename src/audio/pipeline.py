@@ -146,7 +146,7 @@ def transcribe_via_groq(audio_np: np.ndarray) -> Optional[str]:
 # Reused Gemini client (same rationale as the Groq client above).
 _gemini_stt_client = None
 _gemini_stt_client_key = ""
-_GEMINI_STT_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-transcribe")
+_GEMINI_STT_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-transcribe")
 
 
 def _gemini_stt_available() -> bool:
@@ -252,7 +252,7 @@ def transcribe_via_gemini(audio_np: np.ndarray) -> Optional[str]:
         if client is None:
             return None
         from google.genai import types
-        primary = (getattr(config, "GEMINI_STT_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
+        primary = (getattr(config, "GEMINI_STT_MODEL", "gemini-3.1-flash-lite") or "gemini-3.1-flash-lite").strip()
         models = [primary]
         for fb in _GEMINI_STT_FALLBACK_MODELS:
             if fb not in models:
@@ -482,10 +482,10 @@ class AudioPipeline:
         bg_energy = 0.002
         alpha = 0.95
         SPEECH_MULT = 2.4
-        SILENCE_TIMEOUT = getattr(config, "VAD_SILENCE_TIMEOUT", 0.65)
-        MIN_SPEECH_DURATION = getattr(config, "MIN_SPEECH_DURATION", 0.30)
+        SILENCE_TIMEOUT = getattr(config, "VAD_SILENCE_TIMEOUT", 0.42)
+        MIN_SPEECH_DURATION = getattr(config, "MIN_SPEECH_DURATION", 0.25)
 
-        pre_buffer_max = int(0.8 * SAMPLE_RATE)
+        pre_buffer_max = int(0.28 * SAMPLE_RATE)
         pre_buffer = np.zeros(0, dtype=np.float32)
         speech_buffer = []
         is_speaking = False
@@ -611,6 +611,11 @@ class AudioPipeline:
                                     is_speaking = False
                                     _set_listening(False)
                                     full_audio = np.concatenate(speech_buffer)
+                                    # Trim excess trailing silence (keep 0.12s pad) so WAV
+                                    # upload to cloud STT is smaller and faster.
+                                    trim_tail = max(0, int((silence_duration - 0.12) * SAMPLE_RATE))
+                                    if trim_tail > 0 and len(full_audio) > trim_tail + int(0.2 * SAMPLE_RATE):
+                                        full_audio = full_audio[:-trim_tail]
                                     dur = len(full_audio) / SAMPLE_RATE
                                     speech_buffer = []
 
@@ -643,6 +648,7 @@ class AudioPipeline:
                                             from src.ui import events as _events
                                             internal_state.set_user_speech(text)
                                             self.memory.add(kind="speech", text=text, counts_as_activity=True)
+                                            internal_state.speech_ready_event.set()
                                             _events.post("heard", text)
                                         else:
                                             # Noise / empty audio: exit THINKING cleanly.

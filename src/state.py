@@ -15,6 +15,7 @@ class InternalState:
         self.mouth_open: float = 0.0
         self.last_audio_played_time: float = 0.0
         self.is_user_speaking: bool = False
+        self.speech_ready_event = threading.Event()
         # Thinking indicator: True while an LLM turn is in flight (inject /
         # voice). Drives an immediate "THINKING…" on the face so the screen
         # acknowledges within ~50ms instead of after full LLM+TTS (5-30s).

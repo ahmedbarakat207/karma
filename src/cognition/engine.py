@@ -503,7 +503,7 @@ class GroqEngine:
 
 
 
-_GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+_GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
 
 
 def _gemini_model_unavailable(err: str) -> bool:
@@ -545,7 +545,7 @@ class GeminiEngine:
     """
 
     def __init__(self, model_name: Optional[str] = None, api_key: Optional[str] = None):
-        self.model = (model_name or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
+        self.model = (model_name or getattr(config, "GEMINI_MODEL", "gemini-3.1-flash-lite")).strip()
         self._explicit_key = api_key is not None
         self.api_key = (api_key if self._explicit_key
                         else (os.environ.get("GEMINI_API_KEY", "")
@@ -785,7 +785,7 @@ class SwitchableEngine:
             self._active_provider = "local"
         raw = groq_model or getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
         self._groq_model = f"openai/{raw}" if raw in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else raw
-        self._gemini_model = (gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
+        self._gemini_model = (gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.1-flash-lite")).strip()
 
     @property
     def active_provider(self) -> str:
@@ -815,7 +815,7 @@ class SwitchableEngine:
     def _get_engine(self, provider: str) -> Union[LocalEngine, GroqEngine, GeminiEngine]:
         if provider == "gemini":
             if self._gemini_engine is None:
-                current_model = self._gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+                current_model = self._gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.1-flash-lite")
                 self._gemini_engine = GeminiEngine(model_name=current_model)
             return self._gemini_engine
         if provider == "groq":
@@ -859,7 +859,7 @@ class SwitchableEngine:
                 self._groq_model = normalized
                 config.GROQ_MODEL = normalized
             if provider == "gemini":
-                target_model = self._gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+                target_model = self._gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.1-flash-lite")
                 cur_key = (os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")).strip()
                 if (self._gemini_engine is None
                         or getattr(self._gemini_engine, "model", "") != target_model
@@ -992,7 +992,7 @@ def create_engine(use_groq: Optional[bool] = None, model_name: Optional[str] = N
         should_use_gemini = bool(use_gemini)
     should_use_groq = getattr(config, "USE_GROQ", False) if use_groq is None else use_groq
     if should_use_gemini:
-        return GeminiEngine(model_name=gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite"))
+        return GeminiEngine(model_name=gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.1-flash-lite"))
     if should_use_groq:
         model = model_name or getattr(config, "GROQ_MODEL", "gpt-oss-20b")
         return GroqEngine(model_name=model)

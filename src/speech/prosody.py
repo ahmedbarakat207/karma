@@ -263,15 +263,26 @@ class CodeFilter:
 
 
 def _is_cloud_tts(tts: Any) -> bool:
-    """True when tts has an active cloud voice (Gemini/Groq/Edge) that benefits
-    from cohesive multi-sentence synthesis rather than choppy sentence splits."""
+    """True when a quota-limited cloud voice (Gemini/Groq) is actively serving
+    (not cooled down) and benefits from coalescing 1-2 sentences into 1 call.
+
+    Free unlimited Edge TTS and local Piper/Kokoro stream sentence-by-sentence
+    immediately so Sentence 1 starts speaking while Sentence 2 is still generating.
+    """
     try:
-        if getattr(tts, "_gemini_tts_available", None) and tts._gemini_tts_available():
+        active_fn = getattr(tts, "_gemini_tts_active_now", None)
+        if active_fn is not None:
+            if active_fn():
+                return True
+        elif getattr(tts, "_gemini_tts_available", None) and tts._gemini_tts_available():
             return True
         if getattr(tts, "_groq_tts_available", None) and tts._groq_tts_available():
-            return True
-        if getattr(tts, "_edge_tts_available", None) and tts._edge_tts_available():
-            return True
+            try:
+                import time as _t
+                if _t.time() >= float(getattr(tts, "_groq_tts_blocked_until", 0.0) or 0.0):
+                    return True
+            except Exception:
+                return True
     except Exception:
         pass
     return False

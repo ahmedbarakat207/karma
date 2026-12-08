@@ -50,14 +50,18 @@ def cognition_loop(memory, engine, stop_event, tts, store, embedder, speaking_ev
                 or memory.is_user_speaking()
             )
             if memory.unhandled_speech(0):
+                internal_state.speech_ready_event.clear()
                 run_interaction_response(memory, engine, tts, store=store, embedder=emb)
             elif not busy_voice and state.prediction_error > 0.7:
                 think_immediately(memory, engine, tts, store, emb, urgency="HIGH", speaking_event=speaking_event)
             else:
-                # Fast poll (wakeable) so a new utterance starts LLM work in
-                # <=0.1s. Quiet idle thoughts only fire when truly idle (never
-                # mid-conversation or within 45s of spoken audio).
-                stop_event.wait(0.10)
+                # Instant (<1ms) wakeup as soon as STT posts a transcript;
+                # otherwise idle-sleep cleanly at 0.15s intervals.
+                if internal_state.speech_ready_event.wait(timeout=0.15):
+                    internal_state.speech_ready_event.clear()
+                    continue
+                if stop_event.is_set():
+                    break
                 now_t = time.time()
                 since_spoken = now_t - float(getattr(internal_state, "last_audio_played_time", 0.0) or 0.0)
                 since_heard = now_t - float(getattr(internal_state, "last_user_speech_time", 0.0) or 0.0)

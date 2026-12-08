@@ -261,6 +261,43 @@ def _write_groq_tts_blocked_until(ts: float) -> None:
         config.log_debug(f"[speech] Groq TTS block persist note: {e}")
 
 
+def _gemini_tts_cooldowns_path() -> str:
+    try:
+        base = getattr(config, "BASE_DIR", None) or os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        base = "."
+    return os.path.join(base, "data", ".gemini_tts_cooldowns.json")
+
+
+def _read_gemini_tts_cooldowns() -> Dict[str, float]:
+    try:
+        import json
+        with open(_gemini_tts_cooldowns_path(), "r") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        now = time.time()
+        return {str(k): float(v) for k, v in data.items() if float(v) > now}
+    except Exception:
+        return {}
+
+
+def _write_gemini_tts_cooldowns(cooldowns: Dict[str, float]) -> None:
+    try:
+        import json
+        path = _gemini_tts_cooldowns_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        now = time.time()
+        live = {str(k): float(v) for k, v in cooldowns.items() if float(v) > now}
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(live, f)
+        os.replace(tmp, path)
+    except Exception as e:
+        config.log_debug(f"[speech] Gemini TTS cooldown persist note: {e}")
+
+
 class TTSEngine:
     """Bilingual Text-to-Speech engine supporting Kokoro-82M (English) and Nabra-82M (Arabic)
 
@@ -290,7 +327,7 @@ class TTSEngine:
         self._gemini_tts_client = None
         self._gemini_tts_client_key = ""
         self._gemini_tts_model = None
-        self._gemini_tts_cooldowns: Dict[str, float] = {}
+        self._gemini_tts_cooldowns: Dict[str, float] = _read_gemini_tts_cooldowns()
         self._gemini_tts_warned = False
         # Terms-block backoff: once Groq returns model_terms_required, skip
         # cloud attempts for a while (each failed attempt costs ~1.5s of
@@ -945,6 +982,10 @@ class TTSEngine:
             return active
         return ordered
 
+    def _gemini_tts_active_now(self) -> bool:
+        """True only when Gemini TTS is enabled AND at least one model is off cooldown."""
+        return bool(self._gemini_tts_available() and self._gemini_tts_models())
+
     def _synthesize_gemini(self, text: str, speed: float = 1.0) -> Optional[np.ndarray]:
         """Cloud TTS via Gemini (multilingual, ~1s, no local CPU)."""
         if not self._gemini_tts_available():
@@ -1033,6 +1074,7 @@ class TTSEngine:
                         cooldowns = {}
                         self._gemini_tts_cooldowns = cooldowns
                     cooldowns[model] = time.time() + cd
+                    _write_gemini_tts_cooldowns(cooldowns)
                     if self._gemini_tts_model == model:
                         self._gemini_tts_model = None
                     config.log_debug(
