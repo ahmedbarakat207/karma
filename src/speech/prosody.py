@@ -270,6 +270,10 @@ def _is_cloud_tts(tts: Any) -> bool:
     immediately so Sentence 1 starts speaking while Sentence 2 is still generating.
     """
     try:
+        # Edge TTS is primary when available: unlimited & free, so stream
+        # sentence-by-sentence immediately for fastest first-audio latency.
+        if getattr(tts, "_edge_tts_available", None) and tts._edge_tts_available():
+            return False
         active_fn = getattr(tts, "_gemini_tts_active_now", None)
         if active_fn is not None:
             if active_fn():

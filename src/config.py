@@ -363,7 +363,7 @@ GEMINI_TTS_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Kore").strip()
 GEMINI_TTS_SAMPLE_RATE = int(os.environ.get("GEMINI_TTS_SAMPLE_RATE", "24000"))
 GEMINI_TTS_TIMEOUT = float(os.environ.get("GEMINI_TTS_TIMEOUT", "20.0"))
 GEMINI_TTS_MAX_CHARS = int(os.environ.get("GEMINI_TTS_MAX_CHARS", "500"))
-# Edge neural TTS fallback (free, unlimited, native Egyptian Arabic + English).
+# Edge neural TTS (primary — free, unlimited, native Egyptian Arabic + English).
 TTS_USE_EDGE = _env_bool("TTS_USE_EDGE", True)
 EDGE_TTS_VOICE_EN = os.environ.get("EDGE_TTS_VOICE_EN", "en-US-AvaNeural").strip()
 EDGE_TTS_VOICE_AR = os.environ.get("EDGE_TTS_VOICE_AR", "ar-EG-SalmaNeural").strip()

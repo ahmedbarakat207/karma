@@ -1387,8 +1387,18 @@ class TTSEngine:
                 gate = contextlib.nullcontext()
             with gate:
                 try:
-                    # Cloud first: Gemini TTS (~1s), then Groq Orpheus,
-                    # then local Piper/Kokoro fallback (offline).
+                    # Cloud first: Edge TTS (primary — free, unlimited, native
+                    # Egyptian Arabic + English, zero quota caps), then Gemini TTS,
+                    # then Groq Orpheus, then local Piper/Kokoro fallback (offline).
+                    edge_audio = self._synthesize_edge_tts(spoken, speed=speed)
+                    if edge_audio is not None:
+                        try:
+                            if len(self._tts_cache) >= max(4, int(getattr(config, "TTS_CACHE_SIZE", 32))):
+                                self._tts_cache.pop(next(iter(self._tts_cache)))
+                            self._tts_cache[(spoken, round(float(speed), 2))] = edge_audio.copy()
+                        except Exception:
+                            pass
+                        return edge_audio
                     gemini_audio = self._synthesize_gemini(spoken, speed=speed)
                     if gemini_audio is not None:
                         try:
@@ -1407,15 +1417,6 @@ class TTSEngine:
                         except Exception:
                             pass
                         return groq_audio
-                    edge_audio = self._synthesize_edge_tts(spoken, speed=speed)
-                    if edge_audio is not None:
-                        try:
-                            if len(self._tts_cache) >= max(4, int(getattr(config, "TTS_CACHE_SIZE", 32))):
-                                self._tts_cache.pop(next(iter(self._tts_cache)))
-                            self._tts_cache[(spoken, round(float(speed), 2))] = edge_audio.copy()
-                        except Exception:
-                            pass
-                        return edge_audio
                     use_arabic = is_arabic(spoken) and getattr(config, "NABRA_ENABLED", True)
                     engine_name = str(getattr(config, "TTS_ENGINE", "kokoro")).strip().lower()
                     if engine_name == "piper":
