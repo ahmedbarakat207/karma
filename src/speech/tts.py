@@ -183,6 +183,25 @@ def set_system_volume_max() -> None:
 
 
 
+def _compute_mouth_envelope(audio: np.ndarray, sample_rate: int = 24000, fps: int = 25) -> List[float]:
+    """Compute a normalized [0.0..1.0] speech RMS envelope for real-time lip-sync."""
+    if audio is None or len(audio) == 0:
+        return []
+    hop = max(1, int(sample_rate // max(1, fps)))
+    n_frames = len(audio) // hop
+    if n_frames <= 0:
+        rms = float(np.sqrt(np.mean(np.square(audio.astype(np.float32)))))
+        return [min(1.0, rms * 3.5)]
+    trimmed = audio[: n_frames * hop].reshape(n_frames, hop).astype(np.float32)
+    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1))
+    peak = float(np.percentile(rms, 92)) if len(rms) >= 4 else float(np.max(rms))
+    scale = max(peak, 0.08)
+    norm = np.clip(rms / scale, 0.0, 1.0)
+    # Close mouth cleanly during quiet pauses between words/sentences.
+    norm = np.where(norm < 0.09, 0.0, norm)
+    return [round(float(v), 3) for v in norm]
+
+
 def _normalize_audio(audio: Optional[np.ndarray]) -> Optional[np.ndarray]:
     if audio is None or len(audio) == 0:
         return audio
@@ -266,9 +285,12 @@ class TTSEngine:
         # Synth cache: repeated greetings skip synthesis entirely (28s saved).
         self._tts_cache: Dict[tuple, np.ndarray] = {}
         self._groq_tts_client = None
+        self._groq_tts_client_key = ""
         self._groq_tts_warned = False
         self._gemini_tts_client = None
+        self._gemini_tts_client_key = ""
         self._gemini_tts_model = None
+        self._gemini_tts_cooldowns: Dict[str, float] = {}
         self._gemini_tts_warned = False
         # Terms-block backoff: once Groq returns model_terms_required, skip
         # cloud attempts for a while (each failed attempt costs ~1.5s of
@@ -749,16 +771,21 @@ class TTSEngine:
         return bool(os.environ.get("GROQ_API_KEY", "").strip())
 
     def _get_groq_tts_client(self):
+        key = os.environ.get("GROQ_API_KEY", "").strip()
         if self._groq_tts_client is not None:
-            return self._groq_tts_client
+            cached_key = getattr(self, "_groq_tts_client_key", "")
+            if not cached_key or cached_key == key:
+                return self._groq_tts_client
+        if not key:
+            return None
         try:
             from groq import Groq
             timeout = float(getattr(config, "GROQ_TTS_TIMEOUT", 15.0))
             try:
-                self._groq_tts_client = Groq(
-                    api_key=os.environ["GROQ_API_KEY"].strip(), timeout=timeout)
+                self._groq_tts_client = Groq(api_key=key, timeout=timeout)
             except TypeError:
-                self._groq_tts_client = Groq(api_key=os.environ["GROQ_API_KEY"].strip())
+                self._groq_tts_client = Groq(api_key=key)
+            self._groq_tts_client_key = key
             return self._groq_tts_client
         except Exception as e:
             config.log_debug(f"[speech] Groq TTS client note: {e}")
@@ -811,18 +838,7 @@ class TTSEngine:
                 arr = arr.reshape(-1, nch).mean(axis=1).astype(np.float32)
             target = int(config.TTS_SAMPLE_RATE)
             if sr != target:
-                try:
-                    import scipy.signal
-                    import math
-                    g = math.gcd(int(sr), target)
-                    arr = scipy.signal.resample_poly(
-                        arr, target // g, int(sr) // g).astype(np.float32)
-                except Exception:
-                    # Integer decimation fallback (48k->24k etc.).
-                    if sr % target == 0:
-                        arr = arr[:: sr // target].astype(np.float32)
-                    elif target % sr == 0:
-                        arr = np.repeat(arr, target // sr).astype(np.float32)
+                arr = TTSEngine._resample_to_24k(arr, sr)
             return _normalize_audio(np.ascontiguousarray(arr, dtype=np.float32))
         except Exception as e:
             config.log_debug(f"[speech] Groq TTS decode note: {e}")
@@ -835,20 +851,26 @@ class TTSEngine:
                      or os.environ.get("GOOGLE_API_KEY", "")).strip())
 
     def _get_gemini_tts_client(self):
+        key = (os.environ.get("GEMINI_API_KEY", "")
+               or os.environ.get("GOOGLE_API_KEY", "")).strip()
         if self._gemini_tts_client is not None:
-            return self._gemini_tts_client
+            cached_key = getattr(self, "_gemini_tts_client_key", "")
+            if not cached_key or cached_key == key:
+                return self._gemini_tts_client
+        if not key:
+            return None
         try:
             from google import genai
             from google.genai import types
-            key = (os.environ.get("GEMINI_API_KEY", "")
-                   or os.environ.get("GOOGLE_API_KEY", "")).strip()
-            if not key:
-                return None
             timeout = float(getattr(config, "GEMINI_TTS_TIMEOUT", 20.0))
             self._gemini_tts_client = genai.Client(
                 api_key=key,
-                http_options=types.HttpOptions(timeout=int(timeout * 1000)),
+                http_options=types.HttpOptions(
+                    api_version=getattr(config, "GEMINI_API_VERSION", "v1beta"),
+                    timeout=int(timeout * 1000),
+                ),
             )
+            self._gemini_tts_client_key = key
             return self._gemini_tts_client
         except Exception as e:
             config.log_debug(f"[speech] Gemini TTS client note: {e}")
@@ -882,8 +904,31 @@ class TTSEngine:
             "retired", "invalid model", "unknown model", "404",
         ))
 
+    @staticmethod
+    def _gemini_tts_rate_limited(err: str) -> Optional[float]:
+        """Return cooldown seconds if error is 429/503/504, else None."""
+        msg = (err or "").lower()
+        if not any(n in msg for n in (
+            "429", "resource_exhausted", "quota", "rate limit",
+            "503", "504", "deadline_exceeded", "unavailable", "overloaded",
+        )):
+            return None
+        if "perday" in msg or "per day" in msg:
+            return 3600.0
+        m = re.search(r"retry(?:delay)?[^0-9]*(\d+(?:\.\d+)?)s", msg)
+        if m:
+            try:
+                return max(15.0, min(3600.0, float(m.group(1))))
+            except Exception:
+                pass
+        return 60.0
+
     def _gemini_tts_models(self) -> List[str]:
-        """Configured model first, then current GA + legacy TTS fallbacks."""
+        """Configured model first, then current GA + legacy TTS fallbacks.
+
+        Skips models currently in rate-limit cooldown so the robot doesn't
+        keep hammering an exhausted quota bucket on every sentence.
+        """
         primary = getattr(config, "GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
         ordered: List[str] = []
         cached = getattr(self, "_gemini_tts_model", None)
@@ -893,6 +938,11 @@ class TTSEngine:
                   "gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"):
             if m and m not in ordered:
                 ordered.append(m)
+        cooldowns = getattr(self, "_gemini_tts_cooldowns", None)
+        if cooldowns:
+            now = time.time()
+            active = [m for m in ordered if now >= float(cooldowns.get(m, 0.0))]
+            return active
         return ordered
 
     def _synthesize_gemini(self, text: str, speed: float = 1.0) -> Optional[np.ndarray]:
@@ -919,23 +969,36 @@ class TTSEngine:
                 for chunk in chunks:
                     if self.interrupt_event and self.interrupt_event.is_set():
                         return None
-                    resp = client.models.generate_content(
-                        model=model,
-                        contents=chunk,
-                        config=types.GenerateContentConfig(
-                            response_modalities=["AUDIO"],
-                            speech_config=types.SpeechConfig(
-                                voice_config=types.VoiceConfig(
-                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                        voice_name=voice,
+                    def _gen_tts_chunk(prompt_text: str):
+                        return client.models.generate_content(
+                            model=model,
+                            contents=prompt_text,
+                            config=types.GenerateContentConfig(
+                                response_modalities=["AUDIO"],
+                                speech_config=types.SpeechConfig(
+                                    voice_config=types.VoiceConfig(
+                                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                            voice_name=voice,
+                                        )
                                     )
-                                )
+                                ),
                             ),
-                        ),
-                    )
+                        )
+
+                    try:
+                        resp = _gen_tts_chunk(chunk)
+                    except Exception as ce:
+                        # Legacy TTS models (e.g. 2.5 preview) occasionally
+                        # mistake questions for prompts and return 400 "tried
+                        # to generate text". Retry once with explicit read cue.
+                        if "tried to generate text" in str(ce).lower():
+                            resp = _gen_tts_chunk(f"Read aloud verbatim: {chunk}")
+                        else:
+                            raise
                     cands = getattr(resp, "candidates", None) or []
                     if not cands:
-                        return None
+                        parts = []
+                        break
                     content = getattr(cands[0], "content", None)
                     rparts = getattr(content, "parts", None) or []
                     for p in rparts:
@@ -948,7 +1011,7 @@ class TTSEngine:
                         if arr is not None and len(arr) > 0:
                             parts.append(arr)
                 if not parts:
-                    return None
+                    continue
                 full = np.concatenate(parts).astype(np.float32) if len(parts) > 1 else parts[0]
                 self._gemini_tts_model = model
                 config.log_debug(
@@ -961,6 +1024,19 @@ class TTSEngine:
                 if self._gemini_model_unavailable(last_err):
                     config.log_debug(
                         f"[speech] Gemini TTS model {model} unavailable: {last_err[:120]}"
+                    )
+                    continue
+                cd = self._gemini_tts_rate_limited(last_err)
+                if cd is not None:
+                    cooldowns = getattr(self, "_gemini_tts_cooldowns", None)
+                    if cooldowns is None:
+                        cooldowns = {}
+                        self._gemini_tts_cooldowns = cooldowns
+                    cooldowns[model] = time.time() + cd
+                    if self._gemini_tts_model == model:
+                        self._gemini_tts_model = None
+                    config.log_debug(
+                        f"[speech] Gemini TTS model {model} rate-limited/transient ({cd:.0f}s backoff); trying fallback"
                     )
                     continue
                 break
@@ -1051,6 +1127,185 @@ class TTSEngine:
             config.log_debug(f"[speech] Groq TTS error: {e}")
             return None
 
+    def _edge_tts_available(self) -> bool:
+        if not getattr(config, "TTS_USE_EDGE", True):
+            return False
+        try:
+            import edge_tts  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def _synthesize_edge_tts(self, text: str, speed: float = 1.0) -> Optional[np.ndarray]:
+        """Free unlimited neural cloud TTS (native Egyptian Arabic + English).
+
+        Works identically on Raspberry Pi 4B and macOS with zero local CPU load
+        and automatically kicks in when Gemini/Groq TTS hit quota limits.
+        """
+        if not text or not text.strip() or not self._edge_tts_available():
+            return None
+        if self.interrupt_event and self.interrupt_event.is_set():
+            return None
+        import asyncio
+        import shutil
+        import subprocess
+        import tempfile
+        import wave
+        import edge_tts
+
+        arabic = is_arabic(text)
+        voice = (
+            getattr(config, "EDGE_TTS_VOICE_AR", "ar-EG-ShakirNeural")
+            if arabic else getattr(config, "EDGE_TTS_VOICE_EN", "en-US-AvaNeural")
+        )
+        pct = int(round((max(0.75, min(1.30, float(speed or 1.0))) - 1.0) * 100))
+        rate_str = f"{pct:+d}%"
+        timeout = float(getattr(config, "EDGE_TTS_TIMEOUT", 12.0))
+        t0 = time.time()
+
+        async def _fetch_mp3() -> bytes:
+            out = bytearray()
+            comm = edge_tts.Communicate(text, voice=voice, rate=rate_str)
+            async for msg in comm.stream():
+                if self.interrupt_event and self.interrupt_event.is_set():
+                    return b""
+                if msg.get("type") == "audio":
+                    out.extend(msg["data"])
+            return bytes(out)
+
+        try:
+            mp3_bytes = asyncio.run(asyncio.wait_for(_fetch_mp3(), timeout=timeout))
+        except Exception as e:
+            config.log_debug(f"[speech] Edge TTS fetch note ({voice}): {e}")
+            return None
+
+        if not mp3_bytes:
+            return None
+
+        sr = int(config.TTS_SAMPLE_RATE)
+        # Fast path: ffmpeg pipe decode (zero temp files, works on Pi 4B + Mac).
+        if shutil.which("ffmpeg"):
+            try:
+                proc = subprocess.run(
+                    [
+                        "ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", str(sr), "pipe:1",
+                    ],
+                    input=mp3_bytes,
+                    capture_output=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    arr = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                    if len(arr) > 0:
+                        config.log_debug(
+                            f"[speech] Edge TTS {len(arr)} samples in {time.time()-t0:.2f}s ({voice})"
+                        )
+                        return _normalize_audio(arr)
+            except Exception as e:
+                config.log_debug(f"[speech] Edge TTS ffmpeg decode note: {e}")
+
+        # Fallback MP3 decoder on minimal Linux/Pi images if ffmpeg is absent.
+        if shutil.which("mpg123"):
+            try:
+                proc = subprocess.run(
+                    ["mpg123", "-q", "-r", str(sr), "-m", "-s", "-"],
+                    input=mp3_bytes,
+                    capture_output=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    arr = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+                    if len(arr) > 0:
+                        config.log_debug(
+                            f"[speech] Edge TTS (mpg123) {len(arr)} samples in {time.time()-t0:.2f}s ({voice})"
+                        )
+                        return _normalize_audio(arr)
+            except Exception as e:
+                config.log_debug(f"[speech] Edge TTS mpg123 decode note: {e}")
+
+        # macOS fallback decoder via afconvert if ffmpeg is absent.
+        if sys.platform == "darwin" and shutil.which("afconvert"):
+            mp3_p = wav_p = None
+            try:
+                fd1, mp3_p = tempfile.mkstemp(prefix="karma_edge_", suffix=".mp3")
+                os.close(fd1)
+                with open(mp3_p, "wb") as f:
+                    f.write(mp3_bytes)
+                fd2, wav_p = tempfile.mkstemp(prefix="karma_edge_", suffix=".wav")
+                os.close(fd2)
+                res = subprocess.run(
+                    ["afconvert", "-f", "WAVE", "-d", f"LEI16@{sr}", mp3_p, wav_p],
+                    capture_output=True, timeout=10,
+                )
+                if res.returncode == 0 and os.path.exists(wav_p):
+                    with wave.open(wav_p, "rb") as wf:
+                        raw = wf.readframes(wf.getnframes())
+                    if raw:
+                        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                        if len(arr) > 0:
+                            config.log_debug(
+                                f"[speech] Edge TTS {len(arr)} samples in {time.time()-t0:.2f}s ({voice})"
+                            )
+                            return _normalize_audio(arr)
+            except Exception as e:
+                config.log_debug(f"[speech] Edge TTS afconvert note: {e}")
+            finally:
+                for p in (mp3_p, wav_p):
+                    if p and os.path.exists(p):
+                        try:
+                            os.unlink(p)
+                        except Exception:
+                            pass
+        return None
+
+    def _synthesize_macos_say(self, text: str, speed: float = 1.0) -> Optional[np.ndarray]:
+        """Zero-dependency macOS `say` fallback (English only — Arabic stub says 'dot')."""
+        if sys.platform != "darwin" or not text or not text.strip() or is_arabic(text):
+            return None
+        import shutil
+        import subprocess
+        import tempfile
+        import wave
+        if not shutil.which("say"):
+            return None
+        voice = "Samantha"
+        rate = max(120, min(230, int(round(172 * max(0.75, min(1.25, float(speed or 1.0)))))))
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="karma_say_", suffix=".wav")
+            os.close(fd)
+            res = subprocess.run(
+                [
+                    "say", "-v", voice, "-r", str(rate),
+                    "-o", tmp_path,
+                    "--file-format=WAVE",
+                    f"--data-format=LEI16@{int(config.TTS_SAMPLE_RATE)}",
+                    text,
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+            if res.returncode != 0 or not os.path.exists(tmp_path):
+                return None
+            with wave.open(tmp_path, "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+            if not raw:
+                return None
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if len(arr) < 1000:
+                return None
+            return _normalize_audio(arr)
+        except Exception as e:
+            config.log_debug(f"[speech] macOS say fallback note: {e}")
+            return None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+
     def _synthesize(self, text: str, speed: float = 1.0) -> Optional[np.ndarray]:
         spoken = clean_for_speech(text)
         if not spoken:
@@ -1097,6 +1352,15 @@ class TTSEngine:
                         except Exception:
                             pass
                         return groq_audio
+                    edge_audio = self._synthesize_edge_tts(spoken, speed=speed)
+                    if edge_audio is not None:
+                        try:
+                            if len(self._tts_cache) >= max(4, int(getattr(config, "TTS_CACHE_SIZE", 32))):
+                                self._tts_cache.pop(next(iter(self._tts_cache)))
+                            self._tts_cache[(spoken, round(float(speed), 2))] = edge_audio.copy()
+                        except Exception:
+                            pass
+                        return edge_audio
                     use_arabic = is_arabic(spoken) and getattr(config, "NABRA_ENABLED", True)
                     engine_name = str(getattr(config, "TTS_ENGINE", "kokoro")).strip().lower()
                     if engine_name == "piper":
@@ -1116,6 +1380,8 @@ class TTSEngine:
                         audio = self._synthesize_english(spoken, speed=speed)
                     else:
                         audio = self._synthesize_english(spoken, speed=speed)
+                    if audio is None and sys.platform == "darwin":
+                        audio = self._synthesize_macos_say(spoken, speed=speed)
                     if audio is not None:
                         try:
                             if len(self._tts_cache) >= max(4, int(getattr(config, "TTS_CACHE_SIZE", 32))):
@@ -1281,12 +1547,59 @@ class TTSEngine:
 
         try:
             audio_arr = np.ascontiguousarray(audio, dtype=np.float32)
-            internal_state.set_playing_audio(True)
-            try:
-                from src.ui.server import broadcast_state_threadsafe
-                broadcast_state_threadsafe()
-            except Exception:
-                pass
+            mouth_env = _compute_mouth_envelope(audio_arr, int(config.TTS_SAMPLE_RATE), fps=25)
+            env_stop = threading.Event()
+            env_thread = None
+
+            def _start_lip_sync() -> None:
+                nonlocal env_thread
+                if env_thread is not None or not mouth_env:
+                    return
+                env_stop.clear()
+                internal_state.set_playing_audio(True)
+                try:
+                    from src.ui.server import broadcast_state_threadsafe, broadcast_mouth_threadsafe
+                    broadcast_state_threadsafe()
+                except Exception:
+                    broadcast_mouth_threadsafe = None
+
+                def _driver():
+                    t_start = time.monotonic()
+                    last_lvl = -1.0
+                    n_env = len(mouth_env)
+                    while not env_stop.is_set():
+                        if self.interrupt_event and self.interrupt_event.is_set():
+                            break
+                        idx = int((time.monotonic() - t_start) * 25.0)
+                        if idx >= n_env:
+                            break
+                        lvl = mouth_env[idx]
+                        if abs(lvl - last_lvl) >= 0.03:
+                            last_lvl = lvl
+                            internal_state.set_mouth_open(lvl)
+                            if broadcast_mouth_threadsafe is not None:
+                                try:
+                                    broadcast_mouth_threadsafe(lvl)
+                                except Exception:
+                                    pass
+                        env_stop.wait(0.04)
+                    internal_state.set_mouth_open(0.0)
+                    if broadcast_mouth_threadsafe is not None:
+                        try:
+                            broadcast_mouth_threadsafe(0.0)
+                        except Exception:
+                            pass
+
+                env_thread = threading.Thread(target=_driver, daemon=True, name="lip_sync_env")
+                env_thread.start()
+
+            def _stop_lip_sync() -> None:
+                nonlocal env_thread
+                env_stop.set()
+                if env_thread is not None and env_thread.is_alive():
+                    env_thread.join(timeout=0.15)
+                env_thread = None
+                internal_state.set_mouth_open(0.0)
 
             # Volume ramp runs in the background: the synchronous
             # amixer/pactl/wpctl storm costs ~0.6s on Pi and would
@@ -1328,7 +1641,18 @@ class TTSEngine:
                     rs16 = np.clip(rs * 32767.0, -32768, 32767).astype(np.int16)
                     resampled = (rs, rs16)
                 except Exception:
-                    resampled = (audio_arr, int16_mono)
+                    # Pure-NumPy fallback when scipy is absent so 24kHz audio is
+                    # never played back at 44.1kHz (1.84x chipmunk speed).
+                    src_rate = max(8000, int(config.TTS_SAMPLE_RATE))
+                    if src_rate != 44100 and len(audio_arr) > 1:
+                        n_out = max(1, int(round(len(audio_arr) * 44100.0 / src_rate)))
+                        x_old = np.linspace(0.0, 1.0, len(audio_arr), dtype=np.float32)
+                        x_new = np.linspace(0.0, 1.0, n_out, dtype=np.float32)
+                        rs = np.interp(x_new, x_old, audio_arr).astype(np.float32)
+                        rs16 = np.clip(rs * 32767.0, -32768, 32767).astype(np.int16)
+                        resampled = (rs, rs16)
+                    else:
+                        resampled = (audio_arr, int16_mono)
                 return resampled
 
             import tempfile
@@ -1338,22 +1662,69 @@ class TTSEngine:
 
             tmp_wav = None
             try:
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                # Prefer RAM-backed /dev/shm on Linux/Pi to eliminate SD card
+                # latency and write wear on every spoken sentence.
+                tmp_dir = "/dev/shm" if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
+                with tempfile.NamedTemporaryFile(suffix=".wav", dir=tmp_dir, delete=False) as tf:
                     tmp_wav = tf.name
 
                 _write_wav(tmp_wav, int16_mono, 1, int(config.TTS_SAMPLE_RATE))
+
+                def _run_player_proc(cmd_list: List[str], timeout_s: float = 30.0) -> tuple:
+                    """Run a CLI audio player with live interrupt polling + lip-sync."""
+                    _start_lip_sync()
+                    proc = subprocess.Popen(
+                        cmd_list,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                    deadline = time.monotonic() + timeout_s
+                    try:
+                        while proc.poll() is None:
+                            if self.interrupt_event and self.interrupt_event.is_set():
+                                proc.terminate()
+                                try:
+                                    proc.wait(timeout=1.0)
+                                except Exception:
+                                    proc.kill()
+                                break
+                            if time.monotonic() > deadline:
+                                proc.kill()
+                                break
+                            time.sleep(0.03)
+                    finally:
+                        _stop_lip_sync()
+                    err_b = proc.stderr.read() if proc.stderr else b""
+                    err_s = err_b.decode(errors="ignore").strip().replace("\n", " ")
+                    ok = (proc.returncode == 0) or bool(self.interrupt_event and self.interrupt_event.is_set())
+                    return ok, err_s
+
+                # Method 0 (macOS): native CoreAudio afplay handles 24kHz WAV
+                # directly at exact pitch/speed and supports clean barge-in.
+                if not played and sys.platform == "darwin" and shutil.which("afplay"):
+                    try:
+                        ok, err_s = _run_player_proc(["afplay", tmp_wav])
+                        if ok:
+                            played = True
+                            backend_used = "afplay (CoreAudio)"
+                        else:
+                            errors.append(f"afplay: {err_s[:80]}")
+                    except Exception as ae:
+                        _stop_lip_sync()
+                        errors.append(f"afplay: {ae}")
 
                 # Method 1: PulseAudio native paplay explicitly targeted to verified NON-HDMI sink
                 pulse_sink = self._find_best_pulse_sink()
                 if not played and pulse_sink and shutil.which("paplay"):
                     try:
-                        p_res = subprocess.run(["paplay", "--device", pulse_sink, tmp_wav], capture_output=True, text=True, timeout=30)
-                        if p_res.returncode == 0:
+                        ok, err_s = _run_player_proc(["paplay", "--device", pulse_sink, tmp_wav])
+                        if ok:
                             played = True
                             backend_used = f"paplay ({pulse_sink})"
                         else:
-                            errors.append(f"paplay {pulse_sink}: {p_res.stderr.strip()[:80]}")
+                            errors.append(f"paplay {pulse_sink}: {err_s[:80]}")
                     except Exception as pe:
+                        _stop_lip_sync()
                         errors.append(f"paplay: {pe}")
 
                 # Method 2: ALSA aplay on prioritized non-HDMI hardware devices
@@ -1366,15 +1737,15 @@ class TTSEngine:
                     for dev in devices_to_try:
                         try:
                             cmd = ["aplay", "-D", dev, tmp_wav] if dev != "default" else ["aplay", tmp_wav]
-                            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                            if proc.returncode == 0:
+                            ok, err_s = _run_player_proc(cmd)
+                            if ok:
                                 played = True
                                 backend_used = f"aplay ({dev})"
                                 break
                             else:
-                                err_text = proc.stderr.strip().replace("\n", " ")
-                                errors.append(f"aplay {dev}: {err_text[:80]}")
+                                errors.append(f"aplay {dev}: {err_s[:80]}")
                         except Exception as e:
+                            _stop_lip_sync()
                             errors.append(f"aplay {dev}: {e}")
 
                 # Only now pay for 44.1kHz stereo (some DACs reject 24k mono).
@@ -1408,11 +1779,14 @@ class TTSEngine:
                             rs_float, _ = _ensure_resampled()
                             play_data = rs_float
                             rate = 44100
+                            _start_lip_sync()
                             sd.play(play_data, rate, device=sd_dev)
                             sd.wait()
+                            _stop_lip_sync()
                             played = True
                             backend_used = f"sounddevice (device #{sd_dev})"
                     except Exception as sde:
+                        _stop_lip_sync()
                         errors.append(f"sounddevice: {sde}")
 
 

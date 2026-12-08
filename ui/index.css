@@ -119,9 +119,18 @@ html,body{width:100vw;height:100vh;overflow:hidden;background:var(--bg);color:va
   position:absolute;top:0;bottom:0;left:var(--sidebar-w);right:0;z-index:30;
   display:flex;flex-direction:column;background:var(--bg);
   border-left:1px solid transparent;
-  transform:translateX(102%);transition:transform 300ms var(--ease);
+  transform:translateX(102%);opacity:0;visibility:hidden;pointer-events:none;
+  transition:transform 300ms var(--ease),opacity 220ms var(--ease),visibility 0s linear 300ms;
 }
-.mode-kiosk .kiosk-workspace{transform:translateX(0);border-left-color:var(--line)}
+.mode-face .kiosk-workspace{
+  display:none !important;
+}
+.mode-kiosk .kiosk-workspace{
+  display:flex;
+  transform:translateX(0);opacity:1;visibility:visible;pointer-events:auto;
+  border-left-color:var(--line);
+  transition:transform 300ms var(--ease),opacity 220ms var(--ease),visibility 0s linear 0s;
+}
 .console-shell{flex:1;display:flex;flex-direction:column;min-height:0;min-width:0}
 .console-nav-rail{
   height:46px;flex-shrink:0;display:flex;align-items:stretch;justify-content:space-between;
@@ -378,6 +387,15 @@ html,body{width:100vw;height:100vh;overflow:hidden;background:var(--bg);color:va
   .code-stage{right:8px;top:8px;bottom:8px;width:min(340px,62%)}
   .code-card-body{font-size:0.64rem}
   .subtitle-bar{bottom:10px;max-width:92%;font-size:0.7rem;padding:7px 12px}
+}
+@media (max-width:620px){
+  :root{--sidebar-w:0px}
+  .mode-kiosk .companion-station{display:none}
+  .hud-left{padding:0 8px;gap:6px}
+  .telemetry-compact{padding:0 8px;gap:4px}
+  .console-trigger-btn{padding:0 8px;gap:4px;font-size:0.6rem}
+  .companion-station{padding:8px 10px}
+  .face-head-row{font-size:0.52rem;letter-spacing:0.12em}
 }
 @media (max-height:520px){
   #top-hud{height:40px}

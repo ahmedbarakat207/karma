@@ -5,7 +5,6 @@ import threading
 import time
 from typing import Optional, List, Tuple
 
-import cv2
 import numpy as np
 
 from src import config
@@ -53,6 +52,7 @@ def _extract_name_introduction(text: str) -> Optional[str]:
 
 def _try_register_face(name: str, memory) -> bool:
     try:
+        import cv2
         import face_recognition
         from src.memory.face_registry import FaceRegistry
 
@@ -111,6 +111,8 @@ def clean_companion_reply(text: str, user_input: Optional[str] = None) -> str:
     if not text:
         return text
     orig = text
+    from src.cognition.engine import _strip_roleplay_and_markdown
+    text = _strip_roleplay_and_markdown(text)
     while True:
         prev = text
         text = re.sub(r'^(?:friend said|user said|user|karma|friend)[!:,.\s\"-]*', '', text, flags=re.IGNORECASE).strip()
@@ -217,13 +219,14 @@ def retrieve_memories(query: str, store, embedder, k: int = 3, threshold: float 
         return ""
 
 
-_BASE_INTERACTION_PROMPT = """You are Karma, a witty, chill friend hanging out in the room.
-You speak naturally like a real person with your own opinions and tastes.
+_BASE_INTERACTION_PROMPT = """You are Karma, a warm, witty, chill friend hanging out in the room.
+You speak out loud like a real human — natural rhythm, contractions, and your own opinions and tastes.
 You love music, especially jazz, lo-fi, and indie rock.
-Never give textbook definitions or lecture like an encyclopedia.
-Never sound like a customer service bot or AI assistant.
-Keep replies brief (1-2 sentences) like a real casual conversation.
-If code is requested, provide a brief conversational note and enclose the code in a ```lang``` block."""
+Never write *asterisk stage directions*, markdown formatting, or bullet lists — everything you say is spoken directly aloud.
+Never give textbook definitions, lecture like an encyclopedia, or sound like an AI assistant.
+Whenever you write ANY Arabic, ALWAYS include full Egyptian colloquial tashkeel (تشكيل كامل بالفتحة والكسرة والضمة والسكون والشدة) on every Arabic word matching spoken Egyptian pronunciation.
+Keep replies brief (1-2 short, natural sentences) like real spoken conversation.
+If code is requested, add one short spoken sentence and put the code in a ```lang``` block."""
 
 
 def active_base_prompt() -> str:
@@ -287,13 +290,12 @@ def speak_and_animate(text: str, tts=None) -> None:
         if not spoken:
             return
 
-        internal_state.set_karma_speech(spoken)
-        internal_state.set_playing_audio(True)
-        try:
-            from src.ui.server import broadcast_state_threadsafe
-            broadcast_state_threadsafe()
-        except Exception:
-            pass
+        def _bcast():
+            try:
+                from src.ui.server import broadcast_state_threadsafe
+                broadcast_state_threadsafe()
+            except Exception:
+                pass
 
         engine_tts = tts
         if engine_tts is None:
@@ -317,30 +319,30 @@ def speak_and_animate(text: str, tts=None) -> None:
         audio_played = False
         if engine_tts is not None:
             try:
-                audio_played = bool(engine_tts.speak(spoken))
+                # Synthesize while staying in THINKING, then hand off to
+                # SPEAKING + subtitle right when playback starts.
+                if hasattr(engine_tts, "_synthesize") and hasattr(engine_tts, "_play_audio"):
+                    audio = engine_tts._synthesize(spoken)
+                    internal_state.set_thinking(False)
+                    internal_state.set_karma_speech(spoken)
+                    _bcast()
+                    if audio is not None:
+                        audio_played = bool(engine_tts._play_audio(audio))
+                else:
+                    internal_state.set_thinking(False)
+                    internal_state.set_karma_speech(spoken)
+                    _bcast()
+                    audio_played = bool(engine_tts.speak(spoken))
             except Exception as e:
                 print(f"[interaction] TTS speak error: {e}", file=sys.stderr)
+        else:
+            internal_state.set_thinking(False)
+            internal_state.set_karma_speech(spoken)
+            _bcast()
 
-        if not audio_played:
-            # Fallback: keep mouth animating on the screen for the estimated speech duration
-            internal_state.set_playing_audio(True)
-            try:
-                from src.ui.server import broadcast_state_threadsafe
-                broadcast_state_threadsafe()
-            except Exception:
-                pass
-
-            est_duration = max(2.5, min(8.0, len(spoken.split()) * 0.45))
-            t0 = time.time()
-            while time.time() - t0 < est_duration:
-                time.sleep(0.05)
-
+        internal_state.set_thinking(False)
         internal_state.set_playing_audio(False)
-        try:
-            from src.ui.server import broadcast_state_threadsafe
-            broadcast_state_threadsafe()
-        except Exception:
-            pass
+        _bcast()
 
     threading.Thread(target=_worker, daemon=True, name="karma_speak_animate").start()
 
@@ -526,9 +528,17 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
         _is_greet = _nq_greet in (
             "hi", "hello", "hey", "yo", "sup", "hi karma", "hey karma",
             "hello karma", "thanks", "thank you", "bye", "goodbye",
+            "ازيك", "عامل ايه", "اهلا", "أهلا", "هاي", "سلام",
+            "صباح الخير", "مساء الخير", "شكرا", "تمام", "ماشي",
         )
         shared_vec = None
-        if not _is_greet and store is not None and embedder is not None and speech_text.strip():
+        _store_has_rows = True
+        if store is not None and hasattr(store, "count"):
+            try:
+                _store_has_rows = store.count() > 0
+            except Exception:
+                _store_has_rows = True
+        if not _is_greet and _store_has_rows and store is not None and embedder is not None and speech_text.strip():
             try:
                 shared_vec = embedder.encode(speech_text).tolist()
             except Exception as e:
@@ -549,7 +559,13 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
 
         sys_parts = [f"{active_base_prompt()}\n{mood_instruction}"]
         if is_arabic(speech_text):
-            sys_parts.append("\nLANGUAGE NOTE: The user is speaking in Arabic. Respond naturally in friendly, witty Egyptian Arabic (عامية مصرية), keeping your answer brief (1-2 sentences).")
+            sys_parts.append(
+                "\nLANGUAGE NOTE: The user is speaking in Arabic. Respond naturally aloud in warm, witty Egyptian Arabic (عامية مصرية), "
+                "1-2 short conversational sentences, with zero *stage directions* or English translations. "
+                "CRITICAL: Put FULL Egyptian colloquial tashkeel (تشكيل كامل بالفتحة والكسرة والضمة والسكون والشدة) on EVERY Arabic word "
+                "matching real Egyptian spoken pronunciation (NOT Fusha/MSA case endings). "
+                "Example style: «أَهْلًا يَا صَاحْبِي، إِزَّيَّك عَامِل إِيهِ النَّهَارْدَة؟ أَنَا تَمَام وَزَيِّ الْفُلّ!»"
+            )
         if people_ctx:    sys_parts.append(f"\nPeople present: {people_ctx.strip()}")
         if vision_ctx:    sys_parts.append(f"\nVisual observations: {vision_ctx.strip()}")
         if vlm_ctx:       sys_parts.append(f"\n{vlm_ctx.strip()}")
@@ -557,7 +573,7 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
             from src.hardware.drive import drive_base as _drive_base
             from src.navigation.explorer import explorer as _explorer
             _loc = memory.consciousness.self_model.get("location", "desk")
-            sys_parts.append(f"\nMovement: you are on wheels near the {_loc}. {_explorer.describe()}; base={_drive_base.describe()}. Narrate moves briefly, never lecture.")
+            sys_parts.append(f"\nBody context: you are on wheels near the {_loc} ({_explorer.describe()}; base={_drive_base.describe()}). Never write *asterisk actions* — just speak naturally.")
         except Exception:
             pass
         if mem_section:   sys_parts.append(f"\nRelevant memories:\n{mem_section.strip()}")
@@ -577,6 +593,13 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
             # full-LLM + full-TTS sequentially (was 30-100s on Pi 4 CPU).
             t_llm0 = time.time()
             raw = ""
+            # Guard against overlapping replies if a previous turn's audio is still finishing.
+            if tts is not None:
+                _spk_ev = getattr(tts, "speaking_event", None)
+                _int_ev = getattr(tts, "interrupt_event", None)
+                if _spk_ev is not None and _spk_ev.is_set() and _int_ev is not None:
+                    _int_ev.set()
+                    time.sleep(0.08)
             use_stream = tts is not None and hasattr(engine, "stream_chat")
             if use_stream:
                 try:
@@ -587,7 +610,7 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
                     def _feed():
                         try:
                             for tok in engine.stream_chat(
-                                sys_prompt, user_prompt, max_tokens=75, history=history
+                                sys_prompt, user_prompt, max_tokens=160, history=history
                             ):
                                 collected.append(tok)
                                 tok_q.put(tok)
@@ -623,32 +646,26 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
                     raw = ""
                     use_stream = False
             if not raw:
-                raw = engine.chat(sys_prompt, user_prompt, max_tokens=75, history=history)
+                use_stream = False
+                raw = engine.chat(sys_prompt, user_prompt, max_tokens=160, history=history)
             reply_text = _extract_plain_text(raw)
 
             if reply_text and len(reply_text) > 1:
                 spoken, code, lang = extract_code_blocks(reply_text)
-                clean_spoken = clean_companion_reply(spoken)
+                clean_spoken = clean_companion_reply(spoken, user_input=speech_text)
                 if code:
                     internal_state.set_active_code(code, lang=lang)
                 print(f"[reply] ({internal_state.mood}) {clean_spoken}")
-                internal_state.set_karma_speech(clean_spoken)
-                try:
-                    from src.ui.server import broadcast_state_threadsafe
-                    broadcast_state_threadsafe()
-                except Exception:
-                    pass
                 _events.post("reply", clean_spoken, {"mood": internal_state.mood})
                 memory.add(kind="reply", text=clean_spoken, counts_as_activity=True)
                 memory.add_conversation(speech_text, clean_spoken)
 
                 if use_stream:
-                    # Audio is streaming in the background via prosody_stream;
-                    # subtitles/mouth state set above. Nothing more to do.
+                    # prosody_stream owns the THINKING -> SPEAKING + subtitle
+                    # handoff at the exact instant TTS audio starts playing.
                     pass
                 else:
-                    # Non-streaming fallback (no TTS engine or no stream_chat):
-                    # speak audio out loud AND animate mouth on the display.
+                    # Non-streaming fallback: speak_and_animate handles sync.
                     speak_and_animate(clean_spoken, tts)
 
             if not clean_spoken:
@@ -663,6 +680,9 @@ def run_interaction_response(memory, engine, tts=None, store=None, embedder=None
         finally:
             memory.mark_handled(latest_ts)
 
-        _thinking_off()
+        # Keep THINKING active while background prosody/TTS synthesizes;
+        # prosody_stream clears THINKING the moment audio starts (or finishes).
+        if not (use_stream and clean_spoken):
+            _thinking_off()
         return clean_spoken
 

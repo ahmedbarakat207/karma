@@ -77,19 +77,24 @@ def _groq_stt_available() -> bool:
 # Reused STT client: avoids a fresh TLS handshake per utterance (~2s saved
 # on the first call after idle; steady-state then ~0.6s).
 _groq_stt_client = None
+_groq_stt_client_key = ""
 
 
 def _get_groq_stt_client():
-    global _groq_stt_client
-    if _groq_stt_client is not None:
+    global _groq_stt_client, _groq_stt_client_key
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not key:
+        return None
+    if _groq_stt_client is not None and _groq_stt_client_key == key:
         return _groq_stt_client
     try:
         from groq import Groq
         timeout = float(getattr(config, "GROQ_STT_TIMEOUT", 8.0))
         try:
-            _groq_stt_client = Groq(api_key=os.environ["GROQ_API_KEY"].strip(), timeout=timeout)
+            _groq_stt_client = Groq(api_key=key, timeout=timeout)
         except TypeError:
-            _groq_stt_client = Groq(api_key=os.environ["GROQ_API_KEY"].strip())
+            _groq_stt_client = Groq(api_key=key)
+        _groq_stt_client_key = key
         return _groq_stt_client
     except Exception as e:
         config.log_debug(f"[audio] Groq STT client note: {e}")
@@ -140,6 +145,8 @@ def transcribe_via_groq(audio_np: np.ndarray) -> Optional[str]:
 
 # Reused Gemini client (same rationale as the Groq client above).
 _gemini_stt_client = None
+_gemini_stt_client_key = ""
+_GEMINI_STT_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-transcribe")
 
 
 def _gemini_stt_available() -> bool:
@@ -154,31 +161,56 @@ def _cloud_stt_available() -> bool:
 
 
 def _get_gemini_stt_client():
-    global _gemini_stt_client
-    if _gemini_stt_client is not None:
+    global _gemini_stt_client, _gemini_stt_client_key
+    key = (os.environ.get("GEMINI_API_KEY", "")
+           or os.environ.get("GOOGLE_API_KEY", "")).strip()
+    if not key:
+        return None
+    if _gemini_stt_client is not None and _gemini_stt_client_key == key:
         return _gemini_stt_client
     try:
         from google import genai
         from google.genai import types
-        key = (os.environ.get("GEMINI_API_KEY", "")
-               or os.environ.get("GOOGLE_API_KEY", "")).strip()
-        timeout = float(getattr(config, "GEMINI_STT_TIMEOUT", 10.0))
+        timeout = float(getattr(config, "GEMINI_STT_TIMEOUT", 15.0))
         _gemini_stt_client = genai.Client(
             api_key=key,
-            http_options=types.HttpOptions(timeout=int(timeout * 1000)),
+            http_options=types.HttpOptions(
+                api_version=getattr(config, "GEMINI_API_VERSION", "v1beta"),
+                timeout=int(timeout * 1000),
+            ),
         )
+        _gemini_stt_client_key = key
         return _gemini_stt_client
     except Exception as e:
         config.log_debug(f"[audio] Gemini STT client note: {e}")
         return None
 
 
+def _gemini_stt_model_unavailable(err: str) -> bool:
+    msg = (err or "").lower()
+    return any(n in msg for n in (
+        "no longer available", "not found", "does not exist", "unsupported",
+        "not supported", "decommission", "shut down", "retired",
+        "invalid model", "unknown model", "404",
+        "503", "504", "429", "deadline_exceeded", "unavailable",
+        "overloaded", "resource_exhausted", "quota",
+    ))
+
+
 _TRANSCRIPT_PREFIX_RE = re.compile(
     r"^(?:transcript(?:ion)?|text|spoken text|audio)\s*[:：]\s*", re.IGNORECASE)
 
 
+_NOISE_TAG_RE = re.compile(r"^(?:<[^>]+>|\[[^\]]+\]|\([^)]+\))$")
+_TIMESTAMP_ONLY_RE = re.compile(r"^[\d:.,\-\s>]+$")
+_NON_SPEECH_SINGLE_WORDS = frozenset({
+    "click", "clicks", "cough", "coughing", "sigh", "noise", "silence",
+    "music", "beep", "static", "applause", "laughter", "breathing", "hum",
+})
+
+
 def _clean_gemini_transcript(text: str) -> str:
-    """Strip labels/quotes/fences Gemini sometimes wraps around a transcript."""
+    """Strip labels/quotes/fences/noise tags/timestamps Gemini sometimes outputs."""
     text = (text or "").strip()
     if not text:
         return ""
@@ -192,6 +224,14 @@ def _clean_gemini_transcript(text: str) -> str:
         first = text.splitlines()[0].strip()
         if first:
             text = first
+    # Reject non-speech noise tags (<noise>, [silence], (music)), SRT timestamps,
+    # and standalone audio-effect tokens (click, cough, static).
+    if (
+        _NOISE_TAG_RE.fullmatch(text)
+        or _TIMESTAMP_ONLY_RE.fullmatch(text)
+        or text.strip(".!? ").lower() in _NON_SPEECH_SINGLE_WORDS
+    ):
+        return ""
     return text
 
 
@@ -212,41 +252,64 @@ def transcribe_via_gemini(audio_np: np.ndarray) -> Optional[str]:
         if client is None:
             return None
         from google.genai import types
-        model = getattr(config, "GEMINI_STT_MODEL", "gemini-2.5-flash-lite")
+        primary = (getattr(config, "GEMINI_STT_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
+        models = [primary]
+        for fb in _GEMINI_STT_FALLBACK_MODELS:
+            if fb not in models:
+                models.append(fb)
         lang = (getattr(config, "WHISPER_LANGUAGE", "") or "").strip()
         prompt = (
-            "Transcribe the speech in this audio exactly as spoken. "
-            "Return only the transcript text, with no quotes, labels, or commentary. "
-            "If there is no intelligible speech, return an empty string."
+            "Transcribe the speech in this audio verbatim in its original spoken language "
+            "and native script (use Arabic script for Arabic, Latin script for English; "
+            "never translate or romanize). "
+            "Return only the spoken words, with no quotes, labels, timestamps, brackets, "
+            "or tags like <noise> or [silence]. "
+            "If there is no clear human speech, return an empty string."
         )
         if lang:
             prompt += f" The spoken language code is {lang}."
         part = types.Part.from_bytes(data=wav, mime_type="audio/wav")
-        cfg_kwargs: dict = {
-            "temperature": 0.0,
-            "max_output_tokens": 512,
-        }
-        # Flash-Lite supports thinking; pin it off so transcription returns in
-        # one shot instead of paying hidden reasoning latency.
-        if "lite" in str(model).lower():
+
+        for model in models:
+            cfg_kwargs: dict = {
+                "temperature": 0.0,
+                "max_output_tokens": 512,
+            }
+            # 2.5 Flash-Lite uses thinking_budget=0; 3.x models reject
+            # thinking_budget=0 (400) and accept thinking_level="MINIMAL".
+            model_l = str(model).lower()
+            if model_l.startswith("gemini-2.5") and "lite" in model_l:
+                try:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                except Exception:
+                    pass
+            elif model_l.startswith("gemini-3") and "transcribe" not in model_l:
+                try:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="MINIMAL")
+                except Exception:
+                    pass
             try:
-                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-            except Exception:
-                pass
-        try:
-            gen_config = types.GenerateContentConfig(**cfg_kwargs)
-        except (TypeError, ValueError):
-            cfg_kwargs.pop("thinking_config", None)
-            gen_config = types.GenerateContentConfig(**cfg_kwargs)
-        resp = client.models.generate_content(
-            model=model,
-            contents=[prompt, part],
-            config=gen_config,
-        )
-        text = _clean_gemini_transcript(getattr(resp, "text", "") or "")
-        if is_valid_transcript(text):
-            config.log_debug(f"[audio] Gemini STT: '{text[:60]}'")
-            return text
+                gen_config = types.GenerateContentConfig(**cfg_kwargs)
+            except (TypeError, ValueError):
+                cfg_kwargs.pop("thinking_config", None)
+                gen_config = types.GenerateContentConfig(**cfg_kwargs)
+            try:
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=[prompt, part],
+                    config=gen_config,
+                )
+            except Exception as e:
+                if _gemini_stt_model_unavailable(str(e)) and model != models[-1]:
+                    config.log_debug(f"[audio] Gemini STT {model} unavailable; retrying next model")
+                    continue
+                config.log_debug(f"[audio] Gemini STT note: {e}")
+                return None
+            text = _clean_gemini_transcript(getattr(resp, "text", "") or "")
+            if is_valid_transcript(text):
+                config.log_debug(f"[audio] Gemini STT ({model}): '{text[:60]}'")
+                return text
+            return None
     except Exception as e:
         config.log_debug(f"[audio] Gemini STT note: {e}")
     return None
@@ -387,7 +450,7 @@ class AudioPipeline:
             config.log_debug(f"[audio] local whisper init error: {e}")
 
     def run(self):
-        q: queue.Queue = queue.Queue()
+        q: queue.Queue = queue.Queue(maxsize=128)
         grace_frames = int(getattr(config, "VAD_POST_SPEECH_GRACE_MS", 200) / 100)
         state = {"was_speaking": False, "grace_frames": 0}
 
@@ -405,137 +468,197 @@ class AudioPipeline:
                 state["grace_frames"] -= 1
                 return
 
-            q.put(indata.copy())
+            try:
+                q.put_nowait(indata.copy())
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(indata.copy())
+                except Exception:
+                    pass
 
         config.log_debug(f"[audio] ready -- streaming microphone audio locally (Barge-in: {getattr(config, 'BARGE_IN_ENABLED', False)})")
 
-
         bg_energy = 0.002
         alpha = 0.95
-        SPEECH_MULT = 2.2
-        SILENCE_TIMEOUT = getattr(config, "VAD_SILENCE_TIMEOUT", 0.35)
-        MIN_SPEECH_DURATION = getattr(config, "MIN_SPEECH_DURATION", 0.20)
+        SPEECH_MULT = 2.4
+        SILENCE_TIMEOUT = getattr(config, "VAD_SILENCE_TIMEOUT", 0.65)
+        MIN_SPEECH_DURATION = getattr(config, "MIN_SPEECH_DURATION", 0.30)
 
         pre_buffer_max = int(0.8 * SAMPLE_RATE)
         pre_buffer = np.zeros(0, dtype=np.float32)
         speech_buffer = []
         is_speaking = False
+        was_agent_speaking = False
         silence_duration = 0.0
         barge_in_consec = 0
 
-        try:
-            with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                                blocksize=BLOCK_SIZE, callback=callback):
-                while not self.stop_event.is_set():
-                    try:
-                        data = q.get(timeout=0.2).flatten()
-                    except queue.Empty:
-                        continue
+        def _set_listening(active: bool) -> None:
+            self.memory.set_user_speaking(active)
+            try:
+                from src.state import internal_state as _st
+                _st.set_user_speaking(active)
+                if active:
+                    # Clear stale reply subtitle the moment the user begins talking.
+                    _st.clear_karma_speech()
+                from src.ui.server import broadcast_state_threadsafe as _bcast
+                _bcast()
+            except Exception:
+                pass
 
-                    energy = float(np.abs(data).mean())
-
-                    from src.state import internal_state
-                    now = time.time()
-                    time_since_speech = now - getattr(internal_state, "last_audio_played_time", 0.0)
-                    is_agent_speaking = bool(
-                        (self.speaking_event and self.speaking_event.is_set())
-                        or getattr(internal_state, "is_playing_audio", False)
-                        or (time_since_speech < 0.6)
-                    )
-
-                    if not is_agent_speaking and energy > (bg_energy * 10) and energy > 0.05:
-                        self.memory.add(kind="conscious_trigger", text="Loud noise detected!", salience=0.9)
-
-                    threshold = max(bg_energy * SPEECH_MULT, 0.003)
-
-                    is_speech = False
-                    if _silero_vad_model is not None and _torch is not None:
+        # Resilient USB mic loop: if the mic glitches or reconnects on Pi 4B,
+        # retry opening the stream instead of permanently deafening Karma.
+        while not self.stop_event.is_set():
+            try:
+                with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                                    blocksize=BLOCK_SIZE, callback=callback):
+                    while not self.stop_event.is_set():
                         try:
-                            audio_tensor = _torch.from_numpy(data)
-                            prob = _silero_vad_model(audio_tensor, SAMPLE_RATE).item()
-                            req_conf = getattr(config, "BARGE_IN_VAD_CONFIDENCE", 0.70) if is_agent_speaking else getattr(config, "VAD_SPEECH_CONFIDENCE", 0.35)
-                            is_speech = (prob >= req_conf)
-                        except Exception:
-                            gate = (bg_energy * getattr(config, "BARGE_IN_ENERGY_MULT", 3.5)) if is_agent_speaking else threshold
-                            is_speech = (energy > gate)
-                    else:
-                        gate = (bg_energy * getattr(config, "BARGE_IN_ENERGY_MULT", 3.5)) if is_agent_speaking else threshold
-                        is_speech = (energy > gate)
+                            data = q.get(timeout=0.2).flatten()
+                        except queue.Empty:
+                            continue
 
-                    if is_agent_speaking and not getattr(config, "BARGE_IN_ENABLED", False):
-                        is_speech = False
-                        if is_speaking:
-                            is_speaking = False
-                            self.memory.set_user_speaking(False)
+                        energy = float(np.abs(data).mean())
+
+                        from src.state import internal_state
+                        now = time.time()
+                        time_since_speech = now - getattr(internal_state, "last_audio_played_time", 0.0)
+                        is_agent_speaking = bool(
+                            (self.speaking_event and self.speaking_event.is_set())
+                            or getattr(internal_state, "is_playing_audio", False)
+                            or getattr(internal_state, "is_thinking", False)
+                            or (time_since_speech < 0.9)
+                        )
+
+                        barge_in = getattr(config, "BARGE_IN_ENABLED", False)
+                        if is_agent_speaking and not barge_in:
+                            was_agent_speaking = True
+                            if is_speaking:
+                                is_speaking = False
+                                _set_listening(False)
                             speech_buffer = []
                             pre_buffer = np.zeros(0, dtype=np.float32)
-
-                    if is_agent_speaking and is_speech and getattr(config, "BARGE_IN_ENABLED", False):
-                        barge_in_consec += 1
-                        if barge_in_consec >= 4:
-                            print("[audio] 🚨 User spoke over agent — stopping speech immediately!")
-                            if self.interrupt_event:
-                                self.interrupt_event.set()
-                            if self.speaking_event:
-                                self.speaking_event.clear()
-                            is_agent_speaking = False
                             barge_in_consec = 0
-                    else:
-                        barge_in_consec = 0
+                            continue
+                        if was_agent_speaking and not is_agent_speaking:
+                            # Drain any buffered room-echo audio after Karma finishes talking.
+                            was_agent_speaking = False
+                            pre_buffer = np.zeros(0, dtype=np.float32)
+                            speech_buffer = []
+                            while not q.empty():
+                                try:
+                                    q.get_nowait()
+                                except Exception:
+                                    break
+                            continue
 
-                    if not is_speaking:
-                        if not is_agent_speaking:
-                            bg_energy = alpha * bg_energy + (1 - alpha) * energy
-                            pre_buffer = np.concatenate((pre_buffer, data))
-                            if len(pre_buffer) > pre_buffer_max:
-                                pre_buffer = pre_buffer[-pre_buffer_max:]
+                        if not is_agent_speaking and not is_speaking and energy > (bg_energy * 18) and energy > 0.25:
+                            self.memory.add(kind="conscious_trigger", text="Loud noise detected!", salience=0.9)
 
-                    if is_speech:
+                        threshold = max(bg_energy * SPEECH_MULT, 0.003)
+
+                        # Pi 4B CPU saver: skip neural Silero VAD during quiet
+                        # background frames when not already mid-utterance.
+                        is_speech = False
+                        quiet_floor = max(bg_energy * 1.15, 0.0012)
+                        if not is_speaking and not is_agent_speaking and energy < quiet_floor:
+                            is_speech = False
+                        elif _silero_vad_model is not None and _torch is not None:
+                            try:
+                                audio_tensor = _torch.from_numpy(data)
+                                prob = _silero_vad_model(audio_tensor, SAMPLE_RATE).item()
+                                req_conf = getattr(config, "BARGE_IN_VAD_CONFIDENCE", 0.70) if is_agent_speaking else getattr(config, "VAD_SPEECH_CONFIDENCE", 0.35)
+                                is_speech = (prob >= req_conf)
+                            except Exception:
+                                gate = (bg_energy * getattr(config, "BARGE_IN_ENERGY_MULT", 3.5)) if is_agent_speaking else threshold
+                                is_speech = (energy > gate)
+                        else:
+                            gate = (bg_energy * getattr(config, "BARGE_IN_ENERGY_MULT", 3.5)) if is_agent_speaking else threshold
+                            is_speech = (energy > gate)
+
+                        if is_agent_speaking and is_speech and barge_in:
+                            barge_in_consec += 1
+                            if barge_in_consec >= 4:
+                                print("[audio] 🚨 User spoke over agent — stopping speech immediately!")
+                                if self.interrupt_event:
+                                    self.interrupt_event.set()
+                                if self.speaking_event:
+                                    self.speaking_event.clear()
+                                is_agent_speaking = False
+                                barge_in_consec = 0
+                        else:
+                            barge_in_consec = 0
+
                         if not is_speaking:
-                            is_speaking = True
-                            self.memory.set_user_speaking(True)
-                            speech_buffer = [pre_buffer] if len(pre_buffer) > 0 else []
-                        speech_buffer.append(data)
-                        silence_duration = 0.0
-                    else:
-                        if is_speaking:
-                            speech_buffer.append(data)
-                            silence_duration += (BLOCK_SIZE / SAMPLE_RATE)
-                            if silence_duration >= SILENCE_TIMEOUT:
-                                is_speaking = False
-                                self.memory.set_user_speaking(False)
-                                full_audio = np.concatenate(speech_buffer)
-                                dur = len(full_audio) / SAMPLE_RATE
-                                speech_buffer = []
+                            if not is_agent_speaking:
+                                bg_energy = alpha * bg_energy + (1 - alpha) * energy
+                                pre_buffer = np.concatenate((pre_buffer, data))
+                                if len(pre_buffer) > pre_buffer_max:
+                                    pre_buffer = pre_buffer[-pre_buffer_max:]
 
-                                if dur >= MIN_SPEECH_DURATION:
-                                    text = transcribe_audio(full_audio, self.local_whisper)
-                                    if (not text and self.local_whisper is None
-                                            and not self._local_whisper_tried):
-                                        # Cloud STT failed/unconfigured: load
-                                        # local Whisper once, then retry.
-                                        self._load_local_whisper()
-                                        if self.local_whisper is not None:
-                                            text = transcribe_local(full_audio, self.local_whisper)
-                                    if text:
-                                        print(f"[audio] heard: '{text}'")
-                                        from src.state import internal_state
-                                        from src.ui import events as _events
-                                        internal_state.set_user_speech(text)
-                                        self.memory.add(kind="speech", text=text, counts_as_activity=True)
-                                        _events.post("heard", text)
-                                        # Early ack so the face shows THINKING
-                                        # within ~50ms (cognition picks it up
-                                        # ≤0.2s later; LLM+TTS then take secs).
+                        if is_speech:
+                            if not is_speaking:
+                                is_speaking = True
+                                _set_listening(True)
+                                speech_buffer = [pre_buffer] if len(pre_buffer) > 0 else []
+                            speech_buffer.append(data)
+                            silence_duration = 0.0
+                        else:
+                            if is_speaking:
+                                speech_buffer.append(data)
+                                silence_duration += (BLOCK_SIZE / SAMPLE_RATE)
+                                if silence_duration >= SILENCE_TIMEOUT:
+                                    is_speaking = False
+                                    _set_listening(False)
+                                    full_audio = np.concatenate(speech_buffer)
+                                    dur = len(full_audio) / SAMPLE_RATE
+                                    speech_buffer = []
+
+                                    if dur >= MIN_SPEECH_DURATION:
+                                        # Seamless LISTENING -> THINKING handoff right as the
+                                        # user stops talking (no dead IDLE gap during STT!).
                                         try:
                                             internal_state.set_thinking(True)
                                             from src.ui.server import broadcast_state_threadsafe as _bcast
                                             _bcast()
                                         except Exception:
                                             pass
-                                pre_buffer = np.zeros(0, dtype=np.float32)
-        except Exception as e:
-            config.log_debug(f"[audio] stream error: {e}")
+                                        text = transcribe_audio(full_audio, self.local_whisper)
+                                        if (not text and self.local_whisper is None
+                                                and not self._local_whisper_tried):
+                                            # Cloud STT failed/unconfigured: load
+                                            # local Whisper once, then retry.
+                                            self._load_local_whisper()
+                                            if self.local_whisper is not None:
+                                                text = transcribe_local(full_audio, self.local_whisper)
+                                        # Discard frames buffered while STT ran so
+                                        # the loop resumes cleanly on live audio.
+                                        while not q.empty():
+                                            try:
+                                                q.get_nowait()
+                                            except Exception:
+                                                break
+                                        if text:
+                                            print(f"[audio] heard: '{text}'")
+                                            from src.ui import events as _events
+                                            internal_state.set_user_speech(text)
+                                            self.memory.add(kind="speech", text=text, counts_as_activity=True)
+                                            _events.post("heard", text)
+                                        else:
+                                            # Noise / empty audio: exit THINKING cleanly.
+                                            try:
+                                                internal_state.set_thinking(False)
+                                                from src.ui.server import broadcast_state_threadsafe as _bcast
+                                                _bcast()
+                                            except Exception:
+                                                pass
+                                    pre_buffer = np.zeros(0, dtype=np.float32)
+            except Exception as e:
+                config.log_debug(f"[audio] stream error (retrying in 2s): {e}")
+                if is_speaking:
+                    is_speaking = False
+                    _set_listening(False)
+                self.stop_event.wait(2.0)
 
 
 

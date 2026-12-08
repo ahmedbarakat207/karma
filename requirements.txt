@@ -17,4 +17,7 @@ mediapipe
 huggingface_hub
 groq
 google-genai
+edge-tts
+aiohttp
+python-dotenv
 markitdown[pdf]

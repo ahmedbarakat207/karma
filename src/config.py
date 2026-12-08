@@ -1,7 +1,10 @@
 import os
 import sys
 import warnings
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 
 os.environ["PYTHONWARNINGS"] = "ignore"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -92,7 +95,7 @@ N_THREADS = int(os.environ.get("N_THREADS", "2"))
 # Pi 4 cores. Set TTS_THREADS=2 in .env only if forcing offline local LLM.
 TTS_THREADS = int(os.environ.get("TTS_THREADS", str(min(4, os.cpu_count() or 4))))
 
-_DEFAULT_YOLO_DEVICE = "mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
+_DEFAULT_YOLO_DEVICE = "mps" if (torch is not None and hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
 _DEFAULT_GPU_LAYERS = -1 if _DEFAULT_YOLO_DEVICE == "mps" else 0
 
 MODEL_PATH = os.environ.get("MODEL_PATH", os.path.join(MODELS_DIR, "model.gguf"))
@@ -116,12 +119,12 @@ KV_CACHE_TYPE = os.environ.get("KV_CACHE_TYPE", "q8_0").lower()
 FLASH_ATTN = _env_bool("FLASH_ATTN", True)
 
 PERSONA_SYSTEM_PROMPT = (
-    "You are Karma, a witty, chill friend hanging out in the room. "
-    "You speak naturally like a real person with your own opinions and tastes. "
+    "You are Karma, a warm, witty, chill friend hanging out in the room. "
+    "Talk out loud like a real human friend — natural contractions, genuine opinions, casual rhythm. "
     "You love music, especially jazz, lo-fi, and indie rock. "
-    "Never give textbook definitions or lecture like an encyclopedia. "
-    "Never sound like a customer service bot or AI assistant. "
-    "Keep replies brief (1-2 sentences) like a real casual conversation."
+    "Never use roleplay stage directions or asterisks like *rolls over* or *grins*. "
+    "Never use markdown formatting, bullet lists, textbook lectures, or assistant phrases like 'How can I help you?'. "
+    "Keep replies brief (1-2 natural spoken sentences)."
 )
 
 YOLO_MODEL = os.environ.get("YOLO_MODEL", os.path.join(MODELS_DIR, "yolov8n.pt"))
@@ -215,7 +218,7 @@ def log_debug(*args, **kwargs) -> None:
 
 
 def apply_cli_args(argv=None) -> None:
-    global DEBUG, SHOW_VISION_WINDOW, LOG_VISION_TO_CONSOLE, FULLSCREEN_FACE, USE_GROQ, GROQ_MODEL, USE_GEMINI, GEMINI_MODEL
+    global DEBUG, SHOW_VISION_WINDOW, LOG_VISION_TO_CONSOLE, FULLSCREEN_FACE, USE_ELECTRON, USE_GROQ, GROQ_MODEL, USE_GEMINI, GEMINI_MODEL
     if argv is None:
         argv = sys.argv[1:]
 
@@ -308,15 +311,15 @@ GROQ_STT_TIMEOUT = float(os.environ.get("GROQ_STT_TIMEOUT", "8.0"))
 # runs no local Whisper weights. Legacy 2.5 IDs fall back to 3.5 automatically.
 STT_USE_GEMINI = _env_bool("STT_USE_GEMINI", True)
 GEMINI_STT_MODEL = os.environ.get("GEMINI_STT_MODEL", "gemini-3.5-flash-lite").strip()
-GEMINI_STT_TIMEOUT = float(os.environ.get("GEMINI_STT_TIMEOUT", "10.0"))
+GEMINI_STT_TIMEOUT = float(os.environ.get("GEMINI_STT_TIMEOUT", "15.0"))
 SILERO_VAD_MODEL_PATH = os.environ.get("SILERO_VAD_MODEL_PATH", os.path.join(MODELS_DIR, "silero_vad.jit"))
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 512
 MIN_TRANSCRIPT_CHARS = 3
 VAD_SPEECH_CONFIDENCE = float(os.environ.get("VAD_SPEECH_CONFIDENCE", "0.35"))
-VAD_SILENCE_TIMEOUT = float(os.environ.get("VAD_SILENCE_TIMEOUT", "0.35"))
+VAD_SILENCE_TIMEOUT = float(os.environ.get("VAD_SILENCE_TIMEOUT", "0.65"))
 VAD_POST_SPEECH_GRACE_MS = int(os.environ.get("VAD_POST_SPEECH_GRACE_MS", "200"))
-MIN_SPEECH_DURATION = float(os.environ.get("MIN_SPEECH_DURATION", "0.20"))
+MIN_SPEECH_DURATION = float(os.environ.get("MIN_SPEECH_DURATION", "0.30"))
 BARGE_IN_ENABLED = False
 BARGE_IN_VAD_CONFIDENCE = 0.70
 BARGE_IN_ENERGY_MULT = 3.5
@@ -330,7 +333,7 @@ TTS_SAMPLE_RATE = 24000
 SPEAK_THOUGHTS = False
 AUDIO_OUTPUT_DEVICE = os.environ.get("AUDIO_OUTPUT_DEVICE", "")
 ALLOW_HDMI_AUDIO = _env_bool("ALLOW_HDMI_AUDIO", False)
-PROSODY_SENTENCE_BOUNDARIES = r'[.!?،؟]+'
+PROSODY_SENTENCE_BOUNDARIES = r'[.!?؟]+'
 # Clause-level early flush: while the LLM is still generating a long
 # sentence with no terminator yet, prosody may flush at the last
 # clause separator once the buffer reaches this many chars, so local
@@ -360,8 +363,16 @@ GEMINI_TTS_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Kore").strip()
 GEMINI_TTS_SAMPLE_RATE = int(os.environ.get("GEMINI_TTS_SAMPLE_RATE", "24000"))
 GEMINI_TTS_TIMEOUT = float(os.environ.get("GEMINI_TTS_TIMEOUT", "20.0"))
 GEMINI_TTS_MAX_CHARS = int(os.environ.get("GEMINI_TTS_MAX_CHARS", "500"))
+# Edge neural TTS fallback (free, unlimited, native Egyptian Arabic + English).
+TTS_USE_EDGE = _env_bool("TTS_USE_EDGE", True)
+EDGE_TTS_VOICE_EN = os.environ.get("EDGE_TTS_VOICE_EN", "en-US-AvaNeural").strip()
+EDGE_TTS_VOICE_AR = os.environ.get("EDGE_TTS_VOICE_AR", "ar-EG-ShakirNeural").strip()
+EDGE_TTS_TIMEOUT = float(os.environ.get("EDGE_TTS_TIMEOUT", "12.0"))
 # In-memory synth cache (repeated greetings etc. skip synthesis entirely).
 TTS_CACHE_SIZE = int(os.environ.get("TTS_CACHE_SIZE", "32"))
+# Coalesce short cloud TTS replies into one cohesive clip (natural intonation,
+# zero robotic inter-sentence pause, and 2-3x fewer cloud TTS API calls).
+CLOUD_TTS_COALESCE_CHARS = int(os.environ.get("CLOUD_TTS_COALESCE_CHARS", "240"))
 
 # Piper (lightweight neural TTS): VITS voices at 15-65MB each run faster
 # than realtime on Pi 4 (~0.7-2.4s/sentence vs ~10-20s Kokoro-82M).

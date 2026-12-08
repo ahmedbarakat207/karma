@@ -347,8 +347,13 @@ async def test_inject_prompt_and_history(authed, monkeypatch):
         def chat(self, sys_prompt, user_prompt, max_tokens=180, history=None):
             return self._reply
 
+    class DummyTTS:
+        def speak(self, text, speed=1.0):
+            return True
+
     engine = MockEngine()
     monkeypatch.setitem(dash._runtime, "engine", engine)
+    monkeypatch.setitem(dash._runtime, "tts", DummyTTS())
 
     # Empty prompt fails
     async with session.post(base + "/api/inject", json={"text": ""}) as r:
@@ -379,9 +384,11 @@ async def test_inject_prompt_and_history(authed, monkeypatch):
         assert "error" in body
 
 
-def test_direct_text_leaves_no_unhandled_speech():
+def test_direct_text_leaves_no_unhandled_speech(monkeypatch):
     from src.memory.working import WorkingMemory
-    from src.cognition.interaction import run_interaction_response
+    from src.cognition import interaction
+
+    monkeypatch.setattr(interaction, "speak_and_animate", lambda text, tts=None: None)
 
     class MockEngine:
         def chat(self, sys_prompt, user_prompt, max_tokens=75, history=None):
@@ -390,7 +397,7 @@ def test_direct_text_leaves_no_unhandled_speech():
     mem = WorkingMemory()
     engine = MockEngine()
 
-    reply = run_interaction_response(mem, engine, direct_text="what's up karma")
+    reply = interaction.run_interaction_response(mem, engine, direct_text="what's up karma")
     assert reply == "Hey there, ready to hang out!"
 
     # Crucial: direct_text must NOT leave unhandled_speech for cognition_loop to process

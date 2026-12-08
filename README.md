@@ -32,7 +32,7 @@ pip install -r requirements.txt
 ```bash
 python main.py                 # Gemini when keyed, else Groq, else the local GGUF
 python main.py --debug         # + camera window and verbose logging
-python main.py --gemini        # force Gemini 2.5 Flash Lite (Groq/local fallback)
+python main.py --gemini        # force Gemini 3.5 Flash-Lite (Groq/local fallback)
 python main.py --groq          # force Groq cloud inference instead of Gemini/local
 python main.py --no-electron   # OpenCV face window instead of the Electron UI
 ```
@@ -48,7 +48,7 @@ python main.py --no-electron   # OpenCV face window instead of the Electron UI
 - **Qwen2.5-0.5B-Instruct at Q4_K_M** (`models/model.gguf`, ~379 MB) served by llama.cpp, ChatML-prompted. CTX 4096, `q8_0` KV cache, flash attention. Expects ~12–18 tok/s generation on a Pi 4 overclocked to 2 GHz.
 - **Custom fine-tune**: the weights are LoRA-trained on Karma's own 1426-sample bilingual dataset (persona, thoughts, vision grounding, coding, refusals). See `training/`.
 - **Model auto-download**: if `models/model.gguf` is missing, it pulls the stock Qwen GGUF from Hugging Face on first run.
-- **Gemini primary (optional)**: set `GEMINI_API_KEY` in `.env` (or use `--gemini`) and inference moves to `gemini-2.5-flash-lite` — much faster and lighter than the local model on a Pi 4. Thinking is disabled for the lite model to cut latency.
+- **Gemini primary (optional)**: set `GEMINI_API_KEY` in `.env` (or use `--gemini`) and inference moves to `gemini-3.5-flash-lite` — much faster and lighter than the local model on a Pi 4. Thinking is minimized for low latency.
 - **Groq fallback**: `--groq` routes inference to a cloud model (`openai/gpt-oss-20b` default). If Gemini is selected but unreachable/misconfigured, the switchable engine falls through to Groq, then the local GGUF, automatically.
 - **Prompt-lookup speculative decoding** is wired in (`SPECULATIVE_DECODING=prompt_lookup`) but off by default; helps most on RAG-grounded answers.
 
@@ -81,7 +81,7 @@ After 20 minutes idle, Karma announces it's resting, archives the raw session lo
 - **Arabic**: Piper `ar_JO-kareem-medium`, Nabra-82M fallback (auto-selected whenever the reply contains Arabic script).
 - **Streaming prosody**: the reply is synthesized sentence-by-sentence while the LLM is still generating, and each chunk's speed follows the reply's emotion (excited ~1.15x, tired whisper ~0.85x, warm ~0.95x).
 - **Code is never spoken**: fenced code blocks are filtered to the on-screen code panel while only the explanation is voiced. Arabic punctuation (`،؟`) is treated as sentence boundaries.
-- **Gemini voice (optional)**: with `GEMINI_API_KEY` set, TTS uses `gemini-3.8-flash-lite-tts` (voice `Kore`, with automatic fallback to the 3.8 Flash / legacy 2.5 TTS IDs) and STT uses `gemini-2.5-flash-lite` — lower Pi CPU and latency. Piper/Kokoro and Whisper remain the automatic local fallback.
+- **Gemini voice (optional)**: with `GEMINI_API_KEY` set, TTS uses `gemini-3.8-flash-lite-tts` (voice `Kore`, with automatic fallback to the 3.8 Flash / legacy 2.5 TTS IDs) and STT uses `gemini-3.5-flash-lite` — lower Pi CPU and latency. Piper/Kokoro and Whisper remain the automatic local fallback.
 
 ### Seeing
 
@@ -149,7 +149,7 @@ Everything is an env var (or `.env` file) read by `src/config.py`. The service p
 
 **Vision**: `YOLO_MODEL` · `HAND_LANDMARKER_MODEL` · `YOLO_DEVICE` (auto mps/cpu) · `YOLO_IMGSZ` (320) · `ENABLE_YOLO` (true) · `CAMERA_INDEX` (0). Fixed: confidence 0.50, 3 s object dedup.
 
-**Hearing**: `WHISPER_MODEL_PATH` · `WHISPER_MODEL_SIZE` (tiny) · `WHISPER_LANGUAGE` (auto) · `SILERO_VAD_MODEL_PATH` · `VAD_SPEECH_CONFIDENCE` (0.35) · `VAD_SILENCE_TIMEOUT` (0.35) · `VAD_POST_SPEECH_GRACE_MS` (200) · `MIN_SPEECH_DURATION` (0.20). Cloud STT: `STT_USE_GEMINI` (true) · `GEMINI_STT_MODEL` (gemini-2.5-flash-lite) · `STT_USE_GROQ` (true).
+**Hearing**: `WHISPER_MODEL_PATH` · `WHISPER_MODEL_SIZE` (tiny) · `WHISPER_LANGUAGE` (auto) · `SILERO_VAD_MODEL_PATH` · `VAD_SPEECH_CONFIDENCE` (0.35) · `VAD_SILENCE_TIMEOUT` (0.35) · `VAD_POST_SPEECH_GRACE_MS` (200) · `MIN_SPEECH_DURATION` (0.20). Cloud STT: `STT_USE_GEMINI` (true) · `GEMINI_STT_MODEL` (gemini-3.5-flash-lite) · `STT_USE_GROQ` (true).
 
 **Voices**: `TTS_ENGINE` (piper) · `PIPER_VOICE_EN` (en_US-lessac-medium) · `PIPER_VOICE_AR` (ar_JO-kareem-medium) · `TTS_VOICE` (af_bella, kokoro mode) · `USE_KOKORO_ONNX` (false) · `KOKORO_MODEL_PATH` / `KOKORO_VOICES_PATH` · `NABRA_ENABLED` (true) · `NABRA_MODEL_DIR` / `NABRA_REPO_ID` / `NABRA_VOICE`. Cloud TTS: `TTS_USE_GEMINI` (true) · `GEMINI_TTS_MODEL` (gemini-3.8-flash-lite-tts) · `GEMINI_TTS_VOICE` (Kore) · `TTS_USE_GROQ` (true).
 
@@ -178,7 +178,7 @@ Opening `ui/dashboard.html` straight from disk shows a labeled demo of the same 
 
 The on-device TELEMETRY tab shows the same real data (it used to be hardcoded) plus the dashboard URL for discovery.
 
-**Cloud (optional)**: `USE_GEMINI` (true) · `GEMINI_MODEL` (gemini-2.5-flash-lite) · `GEMINI_API_KEY` (in `.env`, never committed; get one at https://aistudio.google.com/apikey) · `USE_GROQ` (true) · `GROQ_MODEL` (openai/gpt-oss-20b) · `GROQ_API_KEY` (in `.env`, never committed). Gemini is tried first when its key is present, then Groq, then the local GGUF.
+**Cloud (optional)**: `USE_GEMINI` (true) · `GEMINI_MODEL` (gemini-3.5-flash-lite) · `GEMINI_API_KEY` (in `.env`, never committed; get one at https://aistudio.google.com/apikey) · `USE_GROQ` (true) · `GROQ_MODEL` (openai/gpt-oss-20b) · `GROQ_API_KEY` (in `.env`, never committed). Gemini is tried first when its key is present, then Groq, then the local GGUF.
 
 ---
 

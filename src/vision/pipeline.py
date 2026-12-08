@@ -1,6 +1,7 @@
 import math
+import os
 import time
-from typing import Set, Tuple, List, Dict, Optional
+from typing import Any, Set, Tuple, List, Dict, Optional
 import cv2
 
 from src import config
@@ -68,7 +69,7 @@ def _publish_frame(frame, bboxes=None, primary_face=None, hand_pts=None, display
     """Downscaled JPEG with YOLO annotations for the dashboard MJPEG stream (throttled)."""
     global _last_published
     now = time.time()
-    if now - _last_published < 0.2:
+    if now - _last_published < 0.30:
         return
     _last_published = now
     try:
@@ -132,27 +133,49 @@ def get_display_resolution() -> Tuple[int, int]:
     )
 
 
+def _open_working_camera(preferred_idx: int = 0) -> Tuple[Optional[Any], int]:
+    """Probe preferred camera index first, then 0..3, verifying frames actually arrive.
+
+    Avoids getting stuck on non-delivering stubs (e.g. macOS Continuity Camera
+    at index 0 while the built-in webcam is at index 1, or a re-enumerated USB
+    webcam on Pi 4B).
+    """
+    indices = [preferred_idx] + [i for i in range(4) if i != preferred_idx]
+    for idx in indices:
+        cap = None
+        try:
+            cap = cv2.VideoCapture(idx)
+            if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
+                continue
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # Pi 4: drop stale frames immediately
+            cap.set(cv2.CAP_PROP_FPS, 15)          # Pi 4: cap camera FPS to ease USB bus
+            # Allow up to 3 warm-up reads for slow UVC / AVFoundation sensors.
+            for _ in range(3):
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size > 0:
+                    return cap, idx
+                time.sleep(0.05)
+            cap.release()
+        except Exception as e:
+            config.log_debug(f"[vision] camera probe index {idx} note: {e}")
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+    return None, preferred_idx
+
+
 def run_vision(memory, stop_event, speaking_event=None) -> None:
     global _last_presence_names, _last_presence_time
     cam_idx = getattr(config, "CAMERA_INDEX", 0)
-    cap = None
-    has_camera = False
-
-    try:
-        test_cap = cv2.VideoCapture(cam_idx)
-        if test_cap is not None and test_cap.isOpened():
-            ok, test_frame = test_cap.read()
-            if ok and test_frame is not None and test_frame.size > 0:
-                has_camera = True
-                cap = test_cap
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # Pi 4: drop stale frames immediately
-                cap.set(cv2.CAP_PROP_FPS, 15)          # Pi 4: cap camera FPS to ease USB bus
-            else:
-                test_cap.release()
-    except Exception as e:
-        config.log_debug(f"[vision] camera probe note: {e}")
+    cap, active_cam_idx = _open_working_camera(cam_idx)
+    has_camera = cap is not None
+    cam_idx = active_cam_idx
 
     if not has_camera:
         print(f"\n[vision] ⚠️ No camera hardware found at index {cam_idx}.")
@@ -180,28 +203,33 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
     face_renderer = FaceRenderer(width=screen_w, height=screen_h)
 
     use_electron = getattr(config, "USE_ELECTRON", True)
+    use_cv_gui = (not use_electron) and (os.environ.get("KARMA_HEADLESS_CV", "").strip().lower() not in ("1", "true", "yes"))
     face_window_name = "Karma"
     curr_dims = [screen_w, screen_h]
 
-    if not use_electron:
-        cv2.namedWindow(face_window_name, cv2.WINDOW_NORMAL)
-        if getattr(config, "FULLSCREEN_FACE", True):
-            try:
-                cv2.setWindowProperty(face_window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-            except Exception:
-                pass
-
-        def on_touch(event, x, y, flags, param):
-            if event == cv2.EVENT_LBUTTONDOWN:
-                if internal_state.get_active_code() is not None and x >= int(curr_dims[0] * 0.30):
-                    internal_state.clear_active_code()
-                    return
-                kiosk_manager.handle_touch(x, y, curr_dims[0], curr_dims[1])
-
+    if use_cv_gui:
         try:
-            cv2.setMouseCallback(face_window_name, on_touch)
+            cv2.namedWindow(face_window_name, cv2.WINDOW_NORMAL)
+            if getattr(config, "FULLSCREEN_FACE", True):
+                try:
+                    cv2.setWindowProperty(face_window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+                except Exception:
+                    pass
+
+            def on_touch(event, x, y, flags, param):
+                if event == cv2.EVENT_LBUTTONDOWN:
+                    if internal_state.get_active_code() is not None and x >= int(curr_dims[0] * 0.30):
+                        internal_state.clear_active_code()
+                        return
+                    kiosk_manager.handle_touch(x, y, curr_dims[0], curr_dims[1])
+
+            try:
+                cv2.setMouseCallback(face_window_name, on_touch)
+            except Exception as e:
+                config.log_debug(f"[vision] mouse callback warning: {e}")
         except Exception as e:
-            config.log_debug(f"[vision] mouse callback warning: {e}")
+            config.log_debug(f"[vision] OpenCV GUI unavailable (headless mode): {e}")
+            use_cv_gui = False
 
     fps_time = time.time()
     frame_count = 0
@@ -214,6 +242,11 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
     # Cache last detector outputs so the rest of the pipeline works on skipped frames.
     _last_bboxes: list = []
     _last_face_result = ([], set(), None, [])
+    _read_fails = 0
+    # Natural idle eye-glance target (hold -> glance -> hold instead of robotic sine wave).
+    import random as _rnd
+    _idle_target = [0.0, 0.0]
+    _idle_next_glance = 0.0
 
     try:
         while not stop_event.is_set():
@@ -225,8 +258,20 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
             if has_camera and cap is not None:
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    time.sleep(0.01)
+                    _read_fails += 1
+                    if _read_fails >= 30:
+                        config.log_debug("[vision] camera read stalled — attempting USB reconnect...")
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        time.sleep(1.0)
+                        cap, cam_idx = _open_working_camera(cam_idx)
+                        _read_fails = 0
+                    else:
+                        time.sleep(0.02)
                     continue
+                _read_fails = 0
 
                 frame_count += 1
                 now = time.time()
@@ -356,9 +401,14 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
             else:
                 time.sleep(getattr(config, "VISION_POLL_SECONDS", 0.033))
                 t = time.time()
-                idle_x = 0.12 * math.sin(t * 0.5)
-                idle_y = 0.06 * math.cos(t * 0.35)
-                internal_state.set_gaze(idle_x, idle_y, is_present=False)
+                if t >= _idle_next_glance:
+                    # Occasional soft glance off-center, then back toward viewer.
+                    if _rnd.random() < 0.45:
+                        _idle_target = [0.0, 0.0]
+                    else:
+                        _idle_target = [_rnd.uniform(-0.28, 0.28), _rnd.uniform(-0.14, 0.10)]
+                    _idle_next_glance = t + _rnd.uniform(2.2, 5.5)
+                internal_state.set_gaze(_idle_target[0], _idle_target[1], is_present=False)
                 display_fps = 30.0
 
             is_talking = bool(
@@ -367,7 +417,7 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
             )
             is_user_speaking = bool(memory.is_user_speaking())
 
-            if not use_electron:
+            if use_cv_gui:
                 target_w, target_h = screen_w, screen_h
                 try:
                     rect = cv2.getWindowImageRect(face_window_name)
@@ -391,7 +441,7 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
                 cv2.imshow(face_window_name, display_frame)
 
             annotated = None
-            if getattr(config, "SHOW_VISION_WINDOW", False) and frame is not None:
+            if use_cv_gui and getattr(config, "SHOW_VISION_WINDOW", False) and frame is not None:
                 annotated = frame.copy()
                 try:
                     shown_bboxes = [
@@ -413,17 +463,17 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
                 else:
                     _publish_frame(frame, bboxes=bboxes, primary_face=primary_face, hand_pts=hand_pts, display_fps=display_fps, is_talking=is_talking)
 
-            if not use_electron or (getattr(config, "SHOW_VISION_WINDOW", False) and has_camera):
+            if use_cv_gui:
                 key = cv2.waitKey(1) & 0xFF
                 if key in (4, 27, ord('q'), ord('Q')):
                     stop_event.set()
                     break
-                elif key in (ord('m'), ord('M')) and not use_electron:
+                elif key in (ord('m'), ord('M')):
                     if kiosk_manager.is_active():
                         kiosk_manager.close()
                     else:
                         kiosk_manager.open_view("map")
-                elif key in (ord('f'), ord('F')) and not use_electron:
+                elif key in (ord('f'), ord('F')):
                     config.FULLSCREEN_FACE = not getattr(config, "FULLSCREEN_FACE", True)
                     prop = cv2.WINDOW_FULLSCREEN if config.FULLSCREEN_FACE else cv2.WINDOW_NORMAL
                     try:
@@ -437,8 +487,6 @@ def run_vision(memory, stop_event, speaking_event=None) -> None:
                             cv2.destroyWindow(CAMERA_WINDOW_NAME)
                         except Exception:
                             pass
-
-            if not use_electron:
                 try:
                     if cv2.getWindowProperty(face_window_name, cv2.WND_PROP_VISIBLE) < 1:
                         stop_event.set()

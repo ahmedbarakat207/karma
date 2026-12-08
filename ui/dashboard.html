@@ -233,7 +233,7 @@ img.cam{width:100%;display:block;background:#000}
         <div class="model-choice-btns">
           <button type="button" class="model-tab-btn on" id="btn-tab-gemini">
             <span class="m-tab-title">GEMINI</span>
-            <span class="m-tab-sub">2.5 Flash-Lite · Cloud</span>
+            <span class="m-tab-sub">3.5 Flash-Lite · Cloud</span>
           </button>
           <button type="button" class="model-tab-btn" id="btn-tab-groq">
             <span class="m-tab-title">GROQ CLOUD</span>
@@ -250,15 +250,16 @@ img.cam{width:100%;display:block;background:#000}
             <div class="cfg">
               <label>GEMINI MODEL</label>
               <select id="sel-gemini-model" style="width:100%">
-                <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite — Fast</option>
-                <option value="gemini-2.5-flash">gemini-2.5-flash — Balanced</option>
-                <option value="gemini-2.5-pro">gemini-2.5-pro — Best</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite — Fast (Default)</option>
+                <option value="gemini-3.5-flash">gemini-3.5-flash — Balanced</option>
+                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite — Ultra-light</option>
+                <option value="gemini-3.8-flash">gemini-3.8-flash — Latest Flash</option>
                 <option value="custom">Custom model name…</option>
               </select>
             </div>
             <div class="cfg hidden" id="row-custom-gemini">
               <label>CUSTOM MODEL NAME</label>
-              <input type="text" id="inp-custom-gemini" placeholder="e.g. gemini-2.5-flash-lite">
+              <input type="text" id="inp-custom-gemini" placeholder="e.g. gemini-3.5-flash-lite">
             </div>
             <div class="cfg">
               <label>GEMINI API KEY <span id="gemini-key-status" class="mini-tag" style="margin-left:6px">CHECKING…</span></label>
@@ -452,7 +453,7 @@ const DEMO = location.protocol === 'file:';
 const DEMO_STATE = {
   mood: 'playful', emotion: 'curious', speaking: false,
   speech: 'Rain on the windows, jazz on the speaker. Good evening to be inside.',
-  model: {provider: 'gemini', name: 'gemini-2.5-flash-lite', use_gemini: true, gemini_model: 'gemini-2.5-flash-lite', has_gemini_key: true, use_groq: false, groq_model: 'openai/gpt-oss-20b', local_model: 'model.gguf', has_groq_key: true},
+  model: {provider: 'gemini', name: 'gemini-3.5-flash-lite', use_gemini: true, gemini_model: 'gemini-3.5-flash-lite', has_gemini_key: true, use_groq: false, groq_model: 'openai/gpt-oss-20b', local_model: 'model.gguf', has_groq_key: true},
   net: {hostname: 'karma', ips: ['192.168.1.42'], dash_port: 8080, dash_url: 'http://192.168.1.42:8080'},
   telemetry: {cpu_pct: 23.4, cpu_temp_c: 48.5, throttled: 'clean', mem_used_pct: 41.0,
     disk_used_pct: 62.0, load_1: 0.82, uptime_s: 3723,
@@ -548,7 +549,7 @@ function renderState(s) {
   const provider = (m.provider || (m.use_gemini ? 'gemini' : (m.use_groq ? 'groq' : 'local'))).toLowerCase();
   const isGemini = provider === 'gemini';
   const isGroq = provider === 'groq';
-  const modelName = isGemini ? (m.gemini_model || 'gemini-2.5-flash-lite')
+  const modelName = isGemini ? (m.gemini_model || 'gemini-3.5-flash-lite')
     : (isGroq ? (m.groq_model || 'cloud') : (m.local_model || 'llama_cpp'));
   const pill = $('h-model-pill');
   if (pill) {
@@ -1078,7 +1079,7 @@ async function loadModel() {
     selectProviderTab(currentProvider);
     $('lbl-local-file').textContent = d.local_model || 'model.gguf';
     syncSelect('sel-gemini-model', 'row-custom-gemini', 'inp-custom-gemini',
-      d.gemini_model || 'gemini-2.5-flash-lite');
+      d.gemini_model || 'gemini-3.5-flash-lite');
     syncSelect('sel-groq-model', 'row-custom-groq', 'inp-custom-groq',
       d.groq_model || 'openai/gpt-oss-20b');
     setKeyBadge('gemini-key-status', d.has_gemini_key);
@@ -1090,7 +1091,7 @@ async function applyModelSwitch(providerOverride) {
   const targetProvider = providerOverride || currentProvider;
   let geminiModel = $('sel-gemini-model').value;
   if (geminiModel === 'custom') {
-    geminiModel = ($('inp-custom-gemini').value || '').trim() || 'gemini-2.5-flash-lite';
+    geminiModel = ($('inp-custom-gemini').value || '').trim() || 'gemini-3.5-flash-lite';
   }
   let groqModel = $('sel-groq-model').value;
   if (groqModel === 'custom') {

@@ -2,6 +2,24 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHELL_LOG="$SCRIPT_DIR/start_robot.log"
+KARMA_LOG="$SCRIPT_DIR/karma.log"
+
+# Rotate logs > 5 MB so 24/7 Pi operation never fills the SD card.
+_rotate_log() {
+    local f="$1"
+    if [ -f "$f" ] && [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+        mv -f "$f" "${f}.1" 2>/dev/null || true
+    fi
+}
+_rotate_log "$SHELL_LOG"
+_rotate_log "$KARMA_LOG"
+
+# Pi 4B stability caps: stop OpenMP/OpenBLAS thread oversubscription and
+# glibc per-thread malloc arenas from causing OOM or thermal brownouts.
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-2}"
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export PYTHONUNBUFFERED=1
 
 # Shell-level startup log — separate from karma.log (Python output).
 # If karma.log is empty but start_robot.log has entries, Python is crashing on import.
@@ -74,10 +92,35 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 _slog "Python: $PYTHON_BIN  ($("$PYTHON_BIN" --version 2>&1))"
 
+# ── Auto-provision lightweight cloud deps after `git pull` ───────────────────
+# Fast (<0.1s) no-op when already installed; if a fresh `git pull` added new
+# cloud voice/LLM deps (e.g. edge-tts, google-genai), install them once with a
+# bounded timeout so offline boot still proceeds cleanly.
+if ! "$PYTHON_BIN" -c "import google.genai, edge_tts, aiohttp, dotenv" 2>/dev/null; then
+    _slog "installing/updating lightweight cloud deps (google-genai, edge-tts, groq, aiohttp, python-dotenv)..."
+    PIP_BIN="$(dirname "$PYTHON_BIN")/pip"
+    if [ -x "$PIP_BIN" ]; then
+        timeout 90 "$PIP_BIN" install -q --upgrade google-genai edge-tts groq aiohttp python-dotenv >> "$SHELL_LOG" 2>&1 || true
+    else
+        timeout 90 "$PYTHON_BIN" -m pip install -q --upgrade google-genai edge-tts groq aiohttp python-dotenv >> "$SHELL_LOG" 2>&1 || true
+    fi
+fi
+
+_backoff=3
 while true; do
+    _rotate_log "$KARMA_LOG"
+    _rotate_log "$SHELL_LOG"
+    _t_start=$(date +%s)
     _slog "launching main.py…"
-    "$PYTHON_BIN" "$SCRIPT_DIR/main.py" >> "$SCRIPT_DIR/karma.log" 2>&1
-    _slog "main.py exited (code $?), restarting in 3 s…"
-    echo "[start_robot] process exited, restarting in 3s…" >> "$SCRIPT_DIR/karma.log"
-    sleep 3
+    "$PYTHON_BIN" "$SCRIPT_DIR/main.py" >> "$KARMA_LOG" 2>&1
+    _rc=$?
+    _uptime=$(( $(date +%s) - _t_start ))
+    if [ "$_uptime" -ge 60 ]; then
+        _backoff=3
+    else
+        _backoff=$(( _backoff < 10 ? _backoff + 2 : 10 ))
+    fi
+    _slog "main.py exited (code $_rc after ${_uptime}s), restarting in ${_backoff}s…"
+    echo "[start_robot] process exited (code $_rc), restarting in ${_backoff}s…" >> "$KARMA_LOG"
+    sleep "$_backoff"
 done

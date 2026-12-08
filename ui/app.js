@@ -11,6 +11,7 @@
     energy: 0.85,
     curiosity: 0.70,
     speaking: false,
+    listening: false,
     thinking: false,
     gazeX: 0.5,
     gazeY: 0.5,
@@ -18,7 +19,9 @@
     activeLang: 'c',
     kioskView: 'face',
     floorIdx: 0,
-    speechText: ''
+    speechText: '',
+    modelProvider: 'gemini',
+    modelName: ''
   };
 
   let kioskData = {
@@ -252,15 +255,30 @@
   function handleServerMessage(msg) {
     if (!msg || !msg.type) return;
 
+    if (msg.type === 'mouth') {
+      targetMouthLevel = Math.max(0, Math.min(1, Number(msg.level) || 0));
+      lastMouthEnvelopeAt = performance.now();
+      return;
+    }
+
     if (msg.type === 'state_update') {
       if (msg.mood) setMood(msg.mood);
       if (msg.emotion) setEmotion(msg.emotion);
       if (msg.energy !== undefined) setEnergy(msg.energy);
       if (msg.curiosity !== undefined) setCuriosity(msg.curiosity);
+      if (msg.mouth_open !== undefined) {
+        targetMouthLevel = Math.max(0, Math.min(1, Number(msg.mouth_open) || 0));
+        if (targetMouthLevel > 0) lastMouthEnvelopeAt = performance.now();
+      }
       if (msg.speaking !== undefined || msg.speech !== undefined) {
         setSpeaking(msg.speaking === true, msg.speech || '');
       }
+      if (msg.listening !== undefined) setListening(msg.listening === true);
       if (msg.thinking !== undefined) setThinking(msg.thinking === true);
+      if (msg.model) {
+        currentState.modelProvider = (msg.model.provider || 'gemini').toUpperCase();
+        currentState.modelName = msg.model.name || '';
+      }
       if (msg.gaze_x !== undefined && msg.gaze_y !== undefined) {
         setGaze(msg.gaze_x, msg.gaze_y);
       }
@@ -321,10 +339,12 @@
       ' · load ' + (t.load_1 != null ? t.load_1 : 'n/a'));
     setFill('tm-mem-fill', t.mem_used_pct);
     const calls = llm.calls || 0;
-    setText('tm-nn-big', calls > 0 ? llm.last_tps + ' tok/s' : 'Groq cloud');
+    const provLabel = currentState.modelProvider || 'GEMINI';
+    const modelLabel = currentState.modelName || provLabel;
+    setText('tm-nn-big', calls > 0 ? llm.last_tps + ' tok/s' : provLabel + ' cloud');
     setText('tm-nn-note', calls > 0
       ? ('last ' + llm.last_tps + ' tok/s · TTFT ' + llm.last_ttft_ms + 'ms · ' + llm.last_tokens + ' tok')
-      : 'Groq API default · local GGUF fallback');
+      : (modelLabel + ' · auto fallback'));
     setFill('tm-nn-fill', calls > 0 ? Math.min(100, llm.last_tps * 5) : 0);
     setText('tm-ac-note', calls > 0 ? ('TTFT ' + llm.last_ttft_ms + 'ms · avg ' + llm.avg_tps + ' tok/s') : 'idle');
     setFill('tm-ac-fill', calls > 0 ? Math.min(100, (llm.last_ttft_ms || 0) / 30) : 0);
@@ -398,19 +418,24 @@
     currentState.curiosity = Math.max(0, Math.min(1, val));
   }
 
-  let speakInterval = null;
+  let targetMouthLevel = 0;
+  let displayMouthLevel = 0;
+  let lastMouthEnvelopeAt = 0;
+  let lastMouthD = '';
 
-  // Subtitle shows whenever fresh reply text is present — even before
-  // audio starts (TTS synth takes 1-28s on Pi). `speaking` only drives
-  // mouth animation + status. Previously the bar hid until audio played,
-  // so the screen stayed blank for the whole LLM+TTS pipeline.
   function updateSubtitle() {
     const txt = (currentState.speechText || '').trim();
-    if (txt) {
+    if (txt && !currentState.thinking) {
       subtitleText.textContent = txt;
       subtitleBar.style.display = 'flex';
-    } else if (currentState.thinking) {
+    } else if (currentState.thinking && !currentState.speaking) {
       subtitleText.textContent = 'Thinking…';
+      subtitleBar.style.display = 'flex';
+    } else if (currentState.listening && !currentState.speaking) {
+      subtitleText.textContent = 'Listening…';
+      subtitleBar.style.display = 'flex';
+    } else if (txt) {
+      subtitleText.textContent = txt;
       subtitleBar.style.display = 'flex';
     } else if (subtitleBar) {
       subtitleBar.style.display = 'none';
@@ -420,15 +445,33 @@
   function updateStatusLine() {
     if (!osStatusText) return;
     if (currentState.speaking) osStatusText.textContent = 'SPEAKING';
+    else if (currentState.listening) osStatusText.textContent = 'LISTENING';
     else if (currentState.thinking) osStatusText.textContent = 'THINKING';
     else osStatusText.textContent = currentState.kioskView === 'face' ? 'STANDBY' : 'CONSOLE';
+  }
+
+  function setListening(isListening) {
+    const next = !!isListening;
+    if (currentState.listening === next) return;
+    currentState.listening = next;
+    updateSubtitle();
+    if (!currentState.speaking) {
+      updateStatusLine();
+      if (micStatusLabel) {
+        micStatusLabel.textContent = next ? 'LISTENING' : (currentState.thinking ? 'THINKING' : 'READY');
+      }
+      // Subtle attentive perk-up when someone starts talking.
+      if (!isBlinking) {
+        applyEye(next ? EYE_EXPRESSIONS.excited : (EYE_EXPRESSIONS[currentState.emotion] || EYE_EXPRESSIONS.playful));
+      }
+    }
   }
 
   function setThinking(isThinking) {
     currentState.thinking = !!isThinking;
     updateSubtitle();
     if (!currentState.speaking) updateStatusLine();
-    if (micStatusLabel && !currentState.speaking) {
+    if (micStatusLabel && !currentState.speaking && !currentState.listening) {
       micStatusLabel.textContent = currentState.thinking ? 'THINKING' : 'READY';
     }
   }
@@ -442,35 +485,23 @@
       if (osStatusText) osStatusText.textContent = 'SPEAKING';
       if (micStatusLabel) micStatusLabel.textContent = 'TALKING';
       if (dockAudioBars) dockAudioBars.classList.add('speaking-active');
-
-      if (!speakInterval) {
-        let frame = 0;
-        speakInterval = setInterval(() => {
-          frame++;
-          // Dynamic talking mouth: clearly articulates with natural vertical & horizontal flex
-          const ph = frame * 0.45;
-          const openY = 14 + Math.round(Math.abs(Math.sin(ph)) * 34);
-          const topY = -Math.round(Math.abs(Math.sin(ph * 1.2)) * 12);
-          const w = 28 + Math.round(Math.cos(ph * 0.7) * 5);
-          mouthPath.setAttribute('d', `M -${w} ${topY} Q 0 ${openY} ${w} ${topY}`);
-        }, 60);
-      }
     } else {
+      targetMouthLevel = 0;
+      displayMouthLevel = 0;
       updateSubtitle();
       updateStatusLine();
-      if (micStatusLabel) micStatusLabel.textContent = currentState.thinking ? 'THINKING' : 'READY';
+      if (micStatusLabel) micStatusLabel.textContent = currentState.listening ? 'LISTENING' : (currentState.thinking ? 'THINKING' : 'READY');
       if (dockAudioBars) dockAudioBars.classList.remove('speaking-active');
 
-      if (speakInterval) {
-        clearInterval(speakInterval);
-        speakInterval = null;
-      }
       const mouthD = MOUTH_EXPRESSIONS[currentState.emotion] || MOUTH_EXPRESSIONS.playful;
-      mouthPath.setAttribute('d', mouthD);
+      if (mouthD !== lastMouthD) {
+        lastMouthD = mouthD;
+        mouthPath.setAttribute('d', mouthD);
+      }
     }
   }
 
-  // Smooth Eye Gaze & Specular Tracking
+  // Smooth Eye Gaze & Audio-Synced Lip Movement
   let targetGazeX = 0.5;
   let targetGazeY = 0.5;
   let currentGazeX = 0.5;
@@ -481,17 +512,19 @@
     targetGazeY = Math.max(0.1, Math.min(0.9, y));
   }
 
-  // Gaze loop capped at ~30fps with change detection: the old uncapped
-  // 60fps loop rewrote SVG transforms every frame, pinning a whole Pi
-  // core in software rendering and stealing time from LLM inference.
+  // Capped at ~30fps with change detection to keep Pi 4B CPU cool while
+  // giving silky-smooth audio-driven lip-sync and gaze tracking.
   let lastGazeWrite = 0;
   let lastOX = null;
   let lastOY = null;
   function updateGazeLoop(ts) {
-    currentGazeX += (targetGazeX - currentGazeX) * 0.12;
-    currentGazeY += (targetGazeY - currentGazeY) * 0.12;
+    // Thoughtful upward glance while thinking so brief cloud waits feel alive.
+    const gx = (currentState.thinking && !currentState.speaking) ? 0.62 : targetGazeX;
+    const gy = (currentState.thinking && !currentState.speaking) ? 0.34 : targetGazeY;
+    currentGazeX += (gx - currentGazeX) * 0.14;
+    currentGazeY += (gy - currentGazeY) * 0.14;
 
-    const now = (typeof ts === 'number') ? ts : 0;
+    const now = (typeof ts === 'number') ? ts : performance.now();
     if (now - lastGazeWrite >= 33) {
       lastGazeWrite = now;
       const offsetX = Math.round((currentGazeX - 0.5) * 300) / 10;
@@ -502,19 +535,40 @@
         eyeLeftContainer.setAttribute('transform', `translate(${280 + offsetX}, ${150 + offsetY})`);
         eyeRightContainer.setAttribute('transform', `translate(${520 + offsetX}, ${150 + offsetY})`);
       }
+
+      if (currentState.speaking) {
+        // Use real audio RMS envelope when active; gentle fallback only if
+        // backend didn't stream envelope frames.
+        let desired = targetMouthLevel;
+        if (now - lastMouthEnvelopeAt > 600) {
+          const t = now * 0.008;
+          desired = Math.max(0, 0.45 * Math.sin(t) + 0.25 * Math.sin(t * 1.7 + 0.6));
+        }
+        displayMouthLevel += (desired - displayMouthLevel) * 0.45;
+        const openY = Math.round(12 + displayMouthLevel * 38);
+        const topY = -Math.round(displayMouthLevel * 8);
+        const w = Math.round(24 + displayMouthLevel * 10);
+        const mouthD = `M -${w} ${topY} Q 0 ${openY} ${w} ${topY}`;
+        if (mouthD !== lastMouthD) {
+          lastMouthD = mouthD;
+          mouthPath.setAttribute('d', mouthD);
+        }
+      }
     }
 
     requestAnimationFrame(updateGazeLoop);
   }
   requestAnimationFrame(updateGazeLoop);
 
-  // Plain blink: discs flatten to a line for an instant, then pop back
+  // Natural blink with occasional human-like double-blink (~18%)
   let isBlinking = false;
-  function triggerBlink() {
+  function triggerBlink(allowDouble = true) {
     if (isBlinking) return;
     isBlinking = true;
 
-    const d = EYE_EXPRESSIONS[currentState.emotion] || EYE_EXPRESSIONS.playful;
+    const d = currentState.listening
+      ? EYE_EXPRESSIONS.excited
+      : (EYE_EXPRESSIONS[currentState.emotion] || EYE_EXPRESSIONS.playful);
     for (const el of [eyeLeftArc, eyeRightArc]) {
       el.setAttribute('d', "M -26 0 L 26 0");
       el.setAttribute('fill', 'none');
@@ -524,7 +578,10 @@
     setTimeout(() => {
       applyEye(d);
       isBlinking = false;
-    }, 130);
+      if (allowDouble && Math.random() < 0.18) {
+        setTimeout(() => triggerBlink(false), 180);
+      }
+    }, 125);
   }
 
   function scheduleNextBlink() {

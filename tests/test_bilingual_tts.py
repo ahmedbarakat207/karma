@@ -42,6 +42,7 @@ def test_clean_for_speech_bilingual():
 
 
 def test_arabic_g2p_phonemizer():
+    pytest.importorskip("misaki")
     g2p = ArabicG2P(diacritize=False)
     # Test Arabic greeting phonemization
     ph = g2p("أهلاً يا صاحبي، عامل إيه؟")
@@ -52,11 +53,7 @@ def test_arabic_g2p_phonemizer():
 
 def test_tts_routing_logic():
     from src import config as cfg
-    with patch("kokoro.KPipeline") as mock_pipeline_cls, \
-         patch.object(cfg, "TTS_ENGINE", "kokoro"):
-        mock_pipe = MagicMock()
-        mock_pipeline_cls.return_value = mock_pipe
-
+    with patch.object(cfg, "TTS_ENGINE", "kokoro"):
         tts = TTSEngine()
 
         # Mock English and Arabic synthesis internal methods

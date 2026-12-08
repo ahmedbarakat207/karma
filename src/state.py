@@ -12,7 +12,9 @@ class InternalState:
         self.mood: str = "playful"
         self.current_emotion: Optional[str] = None
         self.is_playing_audio: bool = False
+        self.mouth_open: float = 0.0
         self.last_audio_played_time: float = 0.0
+        self.is_user_speaking: bool = False
         # Thinking indicator: True while an LLM turn is in flight (inject /
         # voice). Drives an immediate "THINKING…" on the face so the screen
         # acknowledges within ~50ms instead of after full LLM+TTS (5-30s).
@@ -62,6 +64,11 @@ class InternalState:
             self.last_karma_speech = text
             self.last_karma_speech_time = time.time()
 
+    def clear_karma_speech(self) -> None:
+        with self._lock:
+            self.last_karma_speech = None
+            self.last_karma_speech_time = 0.0
+
     def set_gaze(self, x: float, y: float, is_present: bool = True) -> None:
         with self._lock:
             self.gaze_x = max(-1.0, min(1.0, x))
@@ -82,13 +89,22 @@ class InternalState:
 
     def set_playing_audio(self, val: bool) -> None:
         with self._lock:
-            self.is_playing_audio = val
+            self.is_playing_audio = bool(val)
             if not val:
+                self.mouth_open = 0.0
                 self.last_audio_played_time = time.time()
+
+    def set_mouth_open(self, val: float) -> None:
+        with self._lock:
+            self.mouth_open = max(0.0, min(1.0, float(val)))
 
     def set_thinking(self, val: bool) -> None:
         with self._lock:
             self.is_thinking = bool(val)
+
+    def set_user_speaking(self, val: bool) -> None:
+        with self._lock:
+            self.is_user_speaking = bool(val)
 
     def set_camera_frame(self, jpeg: Optional[bytes]) -> None:
         with self._lock:

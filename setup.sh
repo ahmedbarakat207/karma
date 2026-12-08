@@ -318,7 +318,8 @@ fi
 
 log_info "Installing Python dependencies (prebuilt binaries)..."
 
-pip install --prefer-binary requests aiohttp fastapi uvicorn pydantic huggingface_hub
+pip install --prefer-binary requests aiohttp fastapi uvicorn pydantic huggingface_hub python-dotenv
+pip install --prefer-binary google-genai groq edge-tts
 
 pip install --prefer-binary torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu || pip install --prefer-binary torch torchvision torchaudio
 
@@ -529,6 +530,7 @@ EOF
 chown -R "$TARGET_USER:$TARGET_USER" "$TARGET_HOME/.config"
 
 START_SCRIPT="$SCRIPT_DIR/start_robot.sh"
+if [ ! -f "$START_SCRIPT" ]; then
 cat << 'STARTEOF' > "$START_SCRIPT"
 #!/usr/bin/env bash
 
@@ -584,6 +586,7 @@ while true; do
     sleep 3
 done
 STARTEOF
+fi
 chmod +x "$START_SCRIPT"
 chown "$TARGET_USER:$TARGET_USER" "$START_SCRIPT"
 

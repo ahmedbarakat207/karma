@@ -131,7 +131,11 @@ def test_audio_to_wav_bytes():
     assert b"WAVE" in wav_bytes[:12]
 
 
-def test_transcribe_audio_local():
+def test_transcribe_audio_local(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
     class MockSegment:
         def __init__(self, text):
             self.text = text

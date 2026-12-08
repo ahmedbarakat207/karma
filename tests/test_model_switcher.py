@@ -53,44 +53,47 @@ async def authed(dash_server):
         yield session, dash_server
 
 
-def test_switchable_engine_init_and_switch():
-    engine = create_switchable_engine(use_groq=False)
-    assert engine.active_provider == "local"
-    assert not engine.is_groq
+def test_switchable_engine_init_and_switch(monkeypatch):
+    with patch("src.cognition.engine.LocalEngine", return_value=MagicMock()):
+        engine = create_switchable_engine(use_groq=False)
+        assert engine.active_provider == "local"
+        assert not engine.is_groq
 
-    # Switch to groq
-    engine.switch("groq", groq_model="openai/gpt-oss-20b")
-    assert engine.active_provider == "groq"
-    assert engine.is_groq
-    assert "gpt-oss-20b" in engine.active_model_name
+        # Switch to groq
+        engine.switch("groq", groq_model="openai/gpt-oss-20b")
+        assert engine.active_provider == "groq"
+        assert engine.is_groq
+        assert "gpt-oss-20b" in engine.active_model_name
 
-    # Switch to groq with preset shorthand
-    engine.switch("groq", groq_model="gpt-oss-120b")
-    assert config.GROQ_MODEL == "openai/gpt-oss-120b"
+        # Switch to groq with preset shorthand
+        engine.switch("groq", groq_model="gpt-oss-120b")
+        assert config.GROQ_MODEL == "openai/gpt-oss-120b"
 
-    # Switch back to local
-    engine.switch("local")
-    assert engine.active_provider == "local"
-    assert not engine.is_groq
+        # Switch back to local
+        engine.switch("local")
+        assert engine.active_provider == "local"
+        assert not engine.is_groq
 
-    # Invalid provider
-    with pytest.raises(ValueError):
-        engine.switch("unsupported_backend")
+        # Invalid provider
+        with pytest.raises(ValueError):
+            engine.switch("unsupported_backend")
 
 
-def test_switchable_engine_sync_with_config():
-    engine = create_switchable_engine(use_groq=False)
-    assert engine.active_provider == "local"
+def test_switchable_engine_sync_with_config(monkeypatch):
+    monkeypatch.setattr(config, "USE_GEMINI", False)
+    with patch("src.cognition.engine.LocalEngine", return_value=MagicMock()):
+        engine = create_switchable_engine(use_groq=False)
+        assert engine.active_provider == "local"
 
-    config.USE_GROQ = True
-    config.GROQ_MODEL = "llama-3.3-70b-versatile"
-    engine.sync_with_config()
-    assert engine.active_provider == "groq"
-    assert engine.is_groq
+        config.USE_GROQ = True
+        config.GROQ_MODEL = "llama-3.3-70b-versatile"
+        engine.sync_with_config()
+        assert engine.active_provider == "groq"
+        assert engine.is_groq
 
-    config.USE_GROQ = False
-    engine.sync_with_config()
-    assert engine.active_provider == "local"
+        config.USE_GROQ = False
+        engine.sync_with_config()
+        assert engine.active_provider == "local"
 
 
 def test_switchable_engine_delegation():
@@ -314,7 +317,7 @@ async def test_api_model_gemini_get_and_switch(authed, monkeypatch):
         assert "available_gemini_models" in data
         assert "has_gemini_key" in data
         assert data["has_gemini_key"] is True
-        assert "gemini-2.5-flash-lite" in data["available_gemini_models"]
+        assert "gemini-3.5-flash-lite" in data["available_gemini_models"]
         assert data["provider"] == "gemini"
 
     mock_engine = MagicMock(spec=SwitchableEngine)
@@ -323,7 +326,7 @@ async def test_api_model_gemini_get_and_switch(authed, monkeypatch):
 
     async with session.post(base + "/api/model", json={
         "provider": "gemini",
-        "gemini_model": "gemini-2.5-flash-lite",
+        "gemini_model": "gemini-3.5-flash-lite",
         "api_key": "AIza_test_gemini_key",
     }) as r:
         assert r.status == 200
@@ -331,18 +334,18 @@ async def test_api_model_gemini_get_and_switch(authed, monkeypatch):
         assert data["ok"] is True
         assert data["provider"] == "gemini"
         assert data["use_gemini"] is True
-        assert data["gemini_model"] == "gemini-2.5-flash-lite"
+        assert data["gemini_model"] == "gemini-3.5-flash-lite"
         assert config.USE_GEMINI is True
-        assert config.GEMINI_MODEL == "gemini-2.5-flash-lite"
+        assert config.GEMINI_MODEL == "gemini-3.5-flash-lite"
         mock_engine.switch.assert_called_with(
-            "gemini", gemini_model="gemini-2.5-flash-lite")
+            "gemini", gemini_model="gemini-3.5-flash-lite")
 
     async with session.get(base + "/api/state") as r:
         assert r.status == 200
         state = await r.json()
         assert state["model"]["provider"] == "gemini"
         assert state["model"]["use_gemini"] is True
-        assert state["model"]["gemini_model"] == "gemini-2.5-flash-lite"
+        assert state["model"]["gemini_model"] == "gemini-3.5-flash-lite"
 
 
 @pytest.mark.anyio

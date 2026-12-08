@@ -20,7 +20,6 @@ with config.SilenceStderrFD():
     except ImportError:
         pass
 from src.cognition.engine import clean_companion_reply
-from llama_cpp import Llama
 
 
 def get_default_model_path() -> str:
@@ -36,6 +35,7 @@ def get_default_model_path() -> str:
 
 
 def load_engine(model_path: str, ctx_size: int = 2048, threads: int = 4):
+    from llama_cpp import Llama
     if not os.path.exists(model_path):
         print(f"📦 Model not found at '{model_path}'. Downloading {config.HF_FILENAME} from {config.HF_REPO}...")
         from huggingface_hub import hf_hub_download
@@ -276,8 +276,8 @@ def interactive_chat(
 def main():
     parser = argparse.ArgumentParser(description="Karma Brain Interactive CLI")
     parser.add_argument("--model", "-m", type=str, default=get_default_model_path(), help="Path to .gguf model")
-    parser.add_argument("--gemini", action="store_true", help="Use Gemini cloud API (gemini-2.5-flash-lite) instead of local GGUF")
-    parser.add_argument("--gemini-model", type=str, default=getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite"), help="Gemini model name")
+    parser.add_argument("--gemini", action="store_true", help="Use Gemini cloud API (gemini-3.5-flash-lite) instead of local GGUF")
+    parser.add_argument("--gemini-model", type=str, default=getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite"), help="Gemini model name")
     parser.add_argument("--groq", "-g", action="store_true", help="Use Groq cloud API instead of Gemini/local GGUF")
     parser.add_argument("--groq-model", type=str, default=getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b"), help="Groq model name")
     parser.add_argument("--ctx-size", "-c", type=int, default=getattr(config, "CTX_SIZE", 4096), help="Context window")

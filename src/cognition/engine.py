@@ -80,10 +80,29 @@ def _strip_thinking_from_stream(token_iter: Generator[str, None, None]) -> Gener
         yield buf
 
 
+def _strip_roleplay_and_markdown(text: str) -> str:
+    """Strip *stage directions* and inline markdown outside fenced code blocks."""
+    if not text:
+        return text
+    if "```" in text:
+        # Preserve fenced code blocks untouched; clean only prose segments.
+        parts = re.split(r'(```.*?```)', text, flags=re.DOTALL)
+        for i in range(0, len(parts), 2):
+            parts[i] = _strip_roleplay_and_markdown(parts[i])
+        return "".join(parts).strip()
+    # Unwrap **bold** first so emphasis stays spoken.
+    text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)
+    # Remove multi-word *stage directions* (e.g. *rolls closer and grins.*).
+    text = re.sub(r'\*[^*\n]{2,120}\*', lambda m: '' if len(m.group(0).split()) >= 3 or m.group(0).endswith('.*') or m.group(0).endswith('!*') else m.group(0).strip('*'), text)
+    text = re.sub(r'[ \t]{2,}', ' ', text).strip()
+    return text
+
+
 def clean_companion_reply(text: str, user_input: Optional[str] = None) -> str:
     if not text:
         return text
     orig = text
+    text = _strip_roleplay_and_markdown(text)
     while True:
         prev = text
         text = re.sub(r'^(?:friend said|user said|user|karma|friend)[!:,.\s\"-]*', '', text, flags=re.IGNORECASE).strip()
@@ -281,7 +300,9 @@ class GroqEngine:
     def __init__(self, model_name: Optional[str] = None, api_key: Optional[str] = None):
         raw = model_name or getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
         self.model = f"openai/{raw}" if raw in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else raw
-        self.api_key = (api_key or os.environ.get("GROQ_API_KEY", "")).strip()
+        self._explicit_key = api_key is not None
+        self.api_key = (api_key if self._explicit_key else os.environ.get("GROQ_API_KEY", "")).strip()
+        self._client_key = ""
         self.client = None
         self.timeout = float(getattr(config, "GROQ_TIMEOUT", 8.0))
 
@@ -291,14 +312,22 @@ class GroqEngine:
             config.log_debug("[groq] no GROQ_API_KEY — engine will return empty (fast fallback to local)")
             return
 
+        self._init_client(self.api_key)
+
+    def _init_client(self, key: str) -> None:
+        self.client = None
+        self._client_key = ""
+        if not key:
+            return
         try:
             from groq import Groq
             # Single short timeout: a dead network must not stall every
             # utterance, then pay a second full local inference as fallback.
             try:
-                self.client = Groq(api_key=self.api_key, timeout=self.timeout)
+                self.client = Groq(api_key=key, timeout=self.timeout)
             except TypeError:
-                self.client = Groq(api_key=self.api_key)
+                self.client = Groq(api_key=key)
+            self._client_key = key
             config.log_debug(f"[llm] Groq engine initialized with model: {self.model}")
 
         except Exception as e:
@@ -306,9 +335,10 @@ class GroqEngine:
                 from openai import OpenAI
                 self.client = OpenAI(
                     base_url="https://api.groq.com/openai/v1",
-                    api_key=self.api_key,
+                    api_key=key,
                     timeout=self.timeout,
                 )
+                self._client_key = key
                 config.log_debug(f"[llm] Groq OpenAI-compatible client initialized with model: {self.model}")
             except Exception as e2:
                 config.log_debug(f"[llm] Groq client init note: {e2}")
@@ -325,13 +355,15 @@ class GroqEngine:
 
     def _has_key(self) -> bool:
         # Re-read env each call so dashboard key updates apply without restart.
-        if self.api_key and self.api_key.strip():
-            return True
+        if self._explicit_key:
+            return bool(self.api_key and self.client is not None)
         env_key = os.environ.get("GROQ_API_KEY", "").strip()
-        if env_key:
+        if not env_key:
+            return False
+        if env_key != self._client_key or self.client is None:
             self.api_key = env_key
-            return True
-        return False
+            self._init_client(env_key)
+        return self.client is not None
 
     def _create_kwargs(self, budget: int, temperature: float, stream: bool = False) -> Dict[str, Any]:
         # Prefer max_completion_tokens (new Groq API); fall back to max_tokens
@@ -362,7 +394,7 @@ class GroqEngine:
 
     def chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
              temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> str:
-        if not self.client or not self._has_key():
+        if not self._has_key() or not self.client:
             config.log_debug("[groq] client not initialized (set GROQ_API_KEY)")
             return ""
         budget = self._budget(max_tokens)
@@ -409,7 +441,7 @@ class GroqEngine:
 
     def stream_chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
                     temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> Generator[str, None, None]:
-        if not self.client or not self._has_key():
+        if not self._has_key() or not self.client:
             config.log_debug("[groq] client not initialized (set GROQ_API_KEY)")
             return
 
@@ -469,7 +501,7 @@ class GroqEngine:
 
 
 
-_GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+_GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 
 
 def _gemini_model_unavailable(err: str) -> bool:
@@ -482,8 +514,23 @@ def _gemini_model_unavailable(err: str) -> bool:
     ))
 
 
-def _gemini_fallback_model(current: str) -> str:
-    return "" if str(current).strip() == _GEMINI_FALLBACK_MODEL else _GEMINI_FALLBACK_MODEL
+def _gemini_transient_error(err: str) -> bool:
+    """True on transient server/quota errors where a sibling model can answer."""
+    msg = (err or "").lower()
+    return any(n in msg for n in (
+        "503", "504", "429", "deadline_exceeded", "deadline expired",
+        "unavailable", "overloaded", "high demand", "resource_exhausted",
+        "quota", "timed out", "timeout",
+    ))
+
+
+def _gemini_candidate_models(current: str) -> List[str]:
+    cur = str(current or "").strip()
+    out = [cur] if cur else []
+    for fb in _GEMINI_FALLBACK_MODELS:
+        if fb not in out:
+            out.append(fb)
+    return out
 
 
 class GeminiEngine:
@@ -497,17 +544,26 @@ class GeminiEngine:
 
     def __init__(self, model_name: Optional[str] = None, api_key: Optional[str] = None):
         self.model = (model_name or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
-        self.api_key = (api_key
-                        or os.environ.get("GEMINI_API_KEY", "")
-                        or os.environ.get("GOOGLE_API_KEY", "")).strip()
+        self._explicit_key = api_key is not None
+        self.api_key = (api_key if self._explicit_key
+                        else (os.environ.get("GEMINI_API_KEY", "")
+                              or os.environ.get("GOOGLE_API_KEY", ""))).strip()
+        self._client_key = ""
         self.client = None
         self._types = None
-        self.timeout = float(getattr(config, "GEMINI_TIMEOUT", 10.0))
+        self.timeout = float(getattr(config, "GEMINI_TIMEOUT", 15.0))
 
         if not self.api_key:
             config.log_debug("[gemini] no GEMINI_API_KEY — engine returns empty (fast fallback)")
             return
 
+        self._init_client(self.api_key)
+
+    def _init_client(self, key: str) -> None:
+        self.client = None
+        self._client_key = ""
+        if not key:
+            return
         try:
             from google import genai
             from google.genai import types
@@ -516,20 +572,23 @@ class GeminiEngine:
                 api_version=getattr(config, "GEMINI_API_VERSION", "v1beta"),
                 timeout=int(self.timeout * 1000),
             )
-            self.client = genai.Client(api_key=self.api_key, http_options=http_options)
+            self.client = genai.Client(api_key=key, http_options=http_options)
+            self._client_key = key
             config.log_debug(f"[llm] Gemini engine initialized with model: {self.model}")
         except Exception as e:
             config.log_debug(f"[llm] Gemini client init note: {e}")
 
     def _has_key(self) -> bool:
-        if self.api_key and self.api_key.strip():
-            return True
+        if self._explicit_key:
+            return bool(self.api_key and self.client is not None)
         env_key = (os.environ.get("GEMINI_API_KEY", "")
                    or os.environ.get("GOOGLE_API_KEY", "")).strip()
-        if env_key:
+        if not env_key:
+            return False
+        if env_key != self._client_key or self.client is None:
             self.api_key = env_key
-            return True
-        return False
+            self._init_client(env_key)
+        return self.client is not None
 
     @staticmethod
     def _contents(user_prompt: str,
@@ -556,12 +615,19 @@ class GeminiEngine:
             top_p=getattr(config, "DEFAULT_TOP_P", 0.90),
             max_output_tokens=max(1, int(max_tokens)),
         )
-        # 2.5 Flash-Lite accepts thinking_budget=0; 3.x Lite rejects it (400),
-        # so only pin thinking off for the legacy model. 3.5 Lite is already
-        # low-latency without an override.
-        if str(model).startswith("gemini-2.5") and "lite" in str(model).lower():
+        # 2.5 Flash-Lite accepts thinking_budget=0; 3.x models reject
+        # thinking_budget=0 (400) and instead use thinking_level="MINIMAL" to
+        # prevent hidden thought tokens from truncating short replies or
+        # stalling latency.
+        model_l = str(model).lower()
+        if model_l.startswith("gemini-2.5") and "lite" in model_l:
             try:
                 kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                pass
+        elif model_l.startswith("gemini-3") or "flash-lite-latest" in model_l:
+            try:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="MINIMAL")
             except Exception:
                 pass
         try:
@@ -573,14 +639,12 @@ class GeminiEngine:
 
     def chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
              temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> str:
-        if not self.client or not self._has_key():
+        if not self._has_key() or not self.client:
             config.log_debug("[gemini] client not initialized (set GEMINI_API_KEY)")
             return ""
         t0 = time.time()
-        models = [self.model]
-        fallback = _gemini_fallback_model(self.model)
-        if fallback:
-            models.append(fallback)
+        models = _gemini_candidate_models(self.model)
+        permanent_switch = False
         for model in models:
             try:
                 response = self.client.models.generate_content(
@@ -589,7 +653,8 @@ class GeminiEngine:
                     config=self._config(system_prompt, max_tokens, temperature, model=model),
                 )
                 text = (getattr(response, "text", "") or "").strip()
-                self.model = model
+                if permanent_switch:
+                    self.model = model
                 try:
                     from src.ui import telemetry as _telemetry
                     usage = getattr(response, "usage_metadata", None)
@@ -599,9 +664,15 @@ class GeminiEngine:
                     pass
                 return clean_companion_reply(_strip_thinking(text).strip())
             except Exception as e:
-                if _gemini_model_unavailable(str(e)) and model != models[-1]:
+                err_s = str(e)
+                if _gemini_model_unavailable(err_s) and model != models[-1]:
+                    permanent_switch = True
                     config.log_debug(
-                        f"[gemini] {model} unavailable; retrying with {models[-1]}")
+                        f"[gemini] {model} unavailable; retrying with next fallback")
+                    continue
+                if _gemini_transient_error(err_s) and model != models[-1]:
+                    config.log_debug(
+                        f"[gemini] {model} transient error ({err_s[:80]}); retrying with next fallback")
                     continue
                 config.log_debug(f"[gemini] chat error: {e}")
                 return ""
@@ -609,7 +680,7 @@ class GeminiEngine:
 
     def stream_chat(self, system_prompt: str, user_prompt: str, max_tokens: int = 160,
                     temperature: float = 0.7, history: Optional[List[Dict[str, str]]] = None) -> Generator[str, None, None]:
-        if not self.client or not self._has_key():
+        if not self._has_key() or not self.client:
             config.log_debug("[gemini] client not initialized (set GEMINI_API_KEY)")
             return
 
@@ -617,31 +688,51 @@ class GeminiEngine:
         _first = [0.0]
         _count = [0]
 
+        models = _gemini_candidate_models(self.model)
+
         def raw_tokens():
-            try:
-                stream = self.client.models.generate_content_stream(
-                    model=self.model,
-                    contents=self._contents(user_prompt, history),
-                    config=self._config(system_prompt, max_tokens, temperature),
-                )
-                for chunk in stream:
-                    text = getattr(chunk, "text", None)
-                    if text:
-                        if not _first[0]:
-                            _first[0] = time.time()
-                        _count[0] += 1
-                        yield text
-            except Exception as e:
-                config.log_debug(f"[gemini] stream error: {e}")
-                return
+            permanent_switch = False
+            for model in models:
+                yielded = False
+                try:
+                    stream = self.client.models.generate_content_stream(
+                        model=model,
+                        contents=self._contents(user_prompt, history),
+                        config=self._config(system_prompt, max_tokens, temperature, model=model),
+                    )
+                    for chunk in stream:
+                        text = getattr(chunk, "text", None)
+                        if text:
+                            if not _first[0]:
+                                _first[0] = time.time()
+                            _count[0] += 1
+                            yielded = True
+                            yield text
+                    if yielded and permanent_switch:
+                        self.model = model
+                    return
+                except Exception as e:
+                    err_s = str(e)
+                    if not yielded and _gemini_model_unavailable(err_s) and model != models[-1]:
+                        permanent_switch = True
+                        config.log_debug(
+                            f"[gemini] stream {model} unavailable; retrying with next fallback")
+                        continue
+                    if not yielded and _gemini_transient_error(err_s) and model != models[-1]:
+                        config.log_debug(
+                            f"[gemini] stream {model} transient error ({err_s[:80]}); retrying with next fallback")
+                        continue
+                    config.log_debug(f"[gemini] stream error: {e}")
+                    return
 
         yield from _strip_thinking_from_stream(raw_tokens())
-        try:
-            from src.ui import telemetry as _telemetry
-            _telemetry.record_llm((_first[0] or time.time()) - _t0,
-                                  time.time() - _t0, max(1, _count[0]))
-        except Exception:
-            pass
+        if _count[0] > 0:
+            try:
+                from src.ui import telemetry as _telemetry
+                _telemetry.record_llm((_first[0] or time.time()) - _t0,
+                                      time.time() - _t0, max(1, _count[0]))
+            except Exception:
+                pass
 
     def close(self) -> None:
         pass
@@ -767,11 +858,17 @@ class SwitchableEngine:
                 config.GROQ_MODEL = normalized
             if provider == "gemini":
                 target_model = self._gemini_model or getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
-                if self._gemini_engine is None or getattr(self._gemini_engine, "model", "") != target_model:
+                cur_key = (os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")).strip()
+                if (self._gemini_engine is None
+                        or getattr(self._gemini_engine, "model", "") != target_model
+                        or (cur_key and getattr(self._gemini_engine, "api_key", "") != cur_key)):
                     self._gemini_engine = GeminiEngine(model_name=target_model)
             elif provider == "groq":
                 target_model = self._groq_model or getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
-                if self._groq_engine is None or getattr(self._groq_engine, "model", "") != target_model:
+                cur_key = os.environ.get("GROQ_API_KEY", "").strip()
+                if (self._groq_engine is None
+                        or getattr(self._groq_engine, "model", "") != target_model
+                        or (cur_key and getattr(self._groq_engine, "api_key", "") != cur_key)):
                     self._groq_engine = GroqEngine(model_name=target_model)
             elif provider == "local":
                 if self._local_engine is None:

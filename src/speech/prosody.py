@@ -12,7 +12,7 @@ _SENTENCE_RE = re.compile(getattr(config, "PROSODY_SENTENCE_BOUNDARIES", r'[.!?]
 # Clause separators for early flushing of long sentences (see below).
 # Arabic comma is already a sentence boundary above; the Arabic
 # semicolon is clause-level.
-_CLAUSE_RE = re.compile(r'[,;:\n—–؛]+')
+_CLAUSE_RE = re.compile(r'[,،;:\n—–؛]+')
 
 _SPEED_MAP = {
     ("excited", "excited"): 1.15,
@@ -62,7 +62,7 @@ def _flush_at_boundary(text: str):
                 if len(head) >= 30 and tail:
                     # Don't split inside numbers like "3,000" (head ends
                     # with the separator, so inspect the char before it).
-                    stripped = head.rstrip(",;:\n—–؛")
+                    stripped = head.rstrip(",،;:\n—–؛")
                     if stripped and stripped[-1].isdigit() and tail[:1].isdigit():
                         continue
                     return [head], tail
@@ -70,7 +70,14 @@ def _flush_at_boundary(text: str):
     split_pos = matches[-1].end()
     if split_pos < len(text) and text[split_pos - 1] == '.' and text[split_pos].isdigit():
         return [], text
-    return [text[:split_pos].strip()], text[split_pos:].lstrip()
+    # Keep closing quotes/brackets/asterisks attached to the sentence they
+    # terminate so "*rolls closer.*" isn't orphaned across two chunks.
+    while split_pos < len(text) and text[split_pos] in ('*', '"', "'", ')', ']'):
+        split_pos += 1
+    head = text[:split_pos].strip()
+    if head.count('*') % 2 == 1 and split_pos == len(text) and len(head) < 120:
+        return [], text
+    return [head], text[split_pos:].lstrip()
 
 
 class _JSONPrefixParser:
@@ -255,11 +262,38 @@ class CodeFilter:
         return [prefix] if prefix else []
 
 
+def _is_cloud_tts(tts: Any) -> bool:
+    """True when tts has an active cloud voice (Gemini/Groq/Edge) that benefits
+    from cohesive multi-sentence synthesis rather than choppy sentence splits."""
+    try:
+        if getattr(tts, "_gemini_tts_available", None) and tts._gemini_tts_available():
+            return True
+        if getattr(tts, "_groq_tts_available", None) and tts._groq_tts_available():
+            return True
+        if getattr(tts, "_edge_tts_available", None) and tts._edge_tts_available():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _clean_chunk_text(text: str) -> str:
+    try:
+        from src.speech.tts import clean_for_speech
+        return clean_for_speech(text)
+    except Exception:
+        return (text or "").strip()
+
+
 def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bool = True) -> None:
     parser = _JSONPrefixParser()
     code_filter = CodeFilter()
     interrupt_event = getattr(tts, "interrupt_event", None)
     speaking_event = getattr(tts, "speaking_event", None)
+    cloud_coalesce = _is_cloud_tts(tts)
+    coalesce_limit = max(80, int(getattr(config, "CLOUD_TTS_COALESCE_CHARS", 240)))
+    cloud_buf: List[str] = []
+    cloud_buf_len = 0
 
     if interrupt_event:
         interrupt_event.clear()
@@ -291,10 +325,12 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
                 text, speed = item
                 try:
                     audio = tts._synthesize(text, speed=speed)
-                    if audio is not None and not (interrupt_event and interrupt_event.is_set()):
-                        audio_q.put(audio)
+                    if not (interrupt_event and interrupt_event.is_set()):
+                        audio_q.put((audio, text))
                 except Exception as e:
                     config.log_debug(f"[prosody] synth error: {e}")
+                    if not (interrupt_event and interrupt_event.is_set()):
+                        audio_q.put((None, text))
         finally:
             audio_q.put(None)
 
@@ -304,6 +340,13 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
         # many DACs with paInvalidSampleRate. tts._play_audio already handles
         # non-HDMI routing, 44.1kHz stereo resampling and paplay/aplay
         # fallbacks, so stream every chunk through it.
+        def _bcast():
+            try:
+                from src.ui.server import broadcast_state_threadsafe
+                broadcast_state_threadsafe()
+            except Exception:
+                pass
+
         try:
             while True:
                 if interrupt_event and interrupt_event.is_set():
@@ -315,15 +358,24 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
                     break
 
                 try:
-                    audio = audio_q.get(timeout=0.05)
+                    item = audio_q.get(timeout=0.05)
                 except queue.Empty:
                     continue
 
-                if audio is None or (interrupt_event and interrupt_event.is_set()):
+                if item is None or (interrupt_event and interrupt_event.is_set()):
                     break
 
+                audio, chunk_text = item
                 try:
+                    # Exact THINKING -> SPEAKING handoff the instant audio is ready.
+                    internal_state.set_thinking(False)
+                    if chunk_text:
+                        internal_state.set_karma_speech(chunk_text)
+                    if audio is None:
+                        _bcast()
+                        continue
                     internal_state.set_playing_audio(True)
+                    _bcast()
                     try:
                         tts._play_audio(audio)
                     except AttributeError:
@@ -335,8 +387,11 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
                 finally:
                     if audio_q.empty():
                         internal_state.set_playing_audio(False)
+                        _bcast()
         finally:
+            internal_state.set_thinking(False)
             internal_state.set_playing_audio(False)
+            _bcast()
 
     synth_t = threading.Thread(target=synth_worker, daemon=True, name="prosody_synth")
     drain_t = threading.Thread(target=drain_worker, daemon=True, name="prosody_drain")
@@ -345,25 +400,28 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
 
     emotion_logged = False
     speed = 1.0
-    announced_speaking = False
 
-    def _announce_speaking():
-        # Flip the face to SPEAKING at the first streamed sentence so the
-        # mouth animates + status updates immediately — previously this
-        # waited for TTS synth + audio-device probing (1-30s on Pi).
-        nonlocal announced_speaking
-        if announced_speaking:
-            return
-        announced_speaking = True
-        try:
-            internal_state.set_playing_audio(True)
-            try:
-                from src.ui.server import broadcast_state_threadsafe
-                broadcast_state_threadsafe()
-            except Exception:
-                pass
-        except Exception:
-            pass
+    def _enqueue_spoken(raw_chunk: str, spd: float, force_flush: bool = False) -> None:
+        nonlocal cloud_buf_len
+        cleaned = _clean_chunk_text(raw_chunk)
+        if cleaned:
+            if cloud_coalesce:
+                cloud_buf.append(cleaned)
+                cloud_buf_len += len(cleaned) + 1
+                if force_flush or cloud_buf_len >= coalesce_limit:
+                    merged = " ".join(cloud_buf).strip()
+                    cloud_buf.clear()
+                    cloud_buf_len = 0
+                    if merged:
+                        synth_q.put((merged, spd))
+            else:
+                synth_q.put((cleaned, spd))
+        elif force_flush and cloud_buf:
+            merged = " ".join(cloud_buf).strip()
+            cloud_buf.clear()
+            cloud_buf_len = 0
+            if merged:
+                synth_q.put((merged, spd))
 
     try:
         for token in token_iter:
@@ -385,16 +443,7 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
                     break
                 for spoken in code_filter.filter_chunk(chunk):
                     if spoken.strip():
-                        # Show subtitles / drive mouth on the face as soon as
-                        # the first sentence streams in — don't wait for TTS.
-                        try:
-                            internal_state.set_karma_speech(spoken.strip())
-                            _announce_speaking()
-                            from src.ui.server import broadcast_state_threadsafe
-                            broadcast_state_threadsafe()
-                        except Exception:
-                            pass
-                        synth_q.put((spoken.strip(), speed))
+                        _enqueue_spoken(spoken.strip(), speed, force_flush=False)
 
     except Exception as e:
         config.log_debug(f"[prosody] token loop error: {e}")
@@ -402,14 +451,9 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
         for rem in parser.flush():
             for spoken in code_filter.filter_chunk(rem):
                 if spoken.strip():
-                    try:
-                        internal_state.set_karma_speech(spoken.strip())
-                        _announce_speaking()
-                        from src.ui.server import broadcast_state_threadsafe as _bcast2
-                        _bcast2()
-                    except Exception:
-                        pass
-                    synth_q.put((spoken.strip(), speed))
+                    _enqueue_spoken(spoken.strip(), speed, force_flush=False)
+        if cloud_buf and not (interrupt_event and interrupt_event.is_set()):
+            _enqueue_spoken("", speed, force_flush=True)
 
         if code_filter.in_code and code_filter.buf:
             code = "".join(code_filter.buf).strip()
@@ -422,6 +466,13 @@ def prosody_stream(token_iter: Generator[str, None, None], tts: Any, verbose: bo
         # process on exit. Wait generously instead.
         synth_t.join(timeout=180.0)
         drain_t.join(timeout=190.0)
+        internal_state.set_thinking(False)
+        internal_state.set_playing_audio(False)
         if speaking_event:
             speaking_event.clear()
         internal_state.current_emotion = None
+        try:
+            from src.ui.server import broadcast_state_threadsafe
+            broadcast_state_threadsafe()
+        except Exception:
+            pass

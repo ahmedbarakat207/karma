@@ -66,15 +66,21 @@ def _get_current_state_payload() -> Dict[str, Any]:
     norm_gaze_x = (internal_state.gaze_x + 1.0) / 2.0
     norm_gaze_y = (internal_state.gaze_y + 1.0) / 2.0
 
-    # Freshness-filter speech like the OpenCV renderer (7s): the Electron
-    # face shows the subtitle whenever text is present, so stale replies
-    # must arrive as "" or the screen would never clear.
+    # Keep subtitle visible for the entire speaking duration, plus 4.5s after
+    # playback ends (or 6.5s after text-only reply) so long replies never vanish
+    # mid-sentence and old replies clear cleanly once Karma is idle.
     now = time.time()
     try:
         _k_age = now - float(getattr(internal_state, "last_karma_speech_time", 0.0) or 0.0)
+        _a_age = now - float(getattr(internal_state, "last_audio_played_time", 0.0) or 0.0)
     except Exception:
-        _k_age = 999.0
-    _fresh_speech = (internal_state.last_karma_speech or "") if _k_age <= 7.0 else ""
+        _k_age, _a_age = 999.0, 999.0
+    _keep_speech = (
+        bool(internal_state.is_playing_audio)
+        or (_a_age <= 4.5 and _k_age <= 30.0)
+        or (_k_age <= 6.5)
+    )
+    _fresh_speech = (internal_state.last_karma_speech or "") if _keep_speech else ""
     try:
         _speech_ts = float(getattr(internal_state, "last_karma_speech_time", 0.0) or 0.0)
     except Exception:
@@ -85,7 +91,7 @@ def _get_current_state_payload() -> Dict[str, Any]:
     is_groq = provider == "groq"
     local_path = getattr(config, "MODEL_PATH", "models/model.gguf")
     local_file = os.path.basename(local_path) if local_path else "model.gguf"
-    active_name = (getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite") if is_gemini
+    active_name = (getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite") if is_gemini
                    else (getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b") if is_groq else local_file))
 
     return {
@@ -95,6 +101,8 @@ def _get_current_state_payload() -> Dict[str, Any]:
         "energy": round(internal_state.energy, 2),
         "curiosity": round(internal_state.curiosity, 2),
         "speaking": internal_state.is_playing_audio,
+        "mouth_open": round(float(getattr(internal_state, "mouth_open", 0.0) or 0.0), 3),
+        "listening": bool(getattr(internal_state, "is_user_speaking", False)),
         "speech": _fresh_speech,
         "speech_ts": _speech_ts,
         "thinking": bool(getattr(internal_state, "is_thinking", False)),
@@ -109,7 +117,7 @@ def _get_current_state_payload() -> Dict[str, Any]:
             "provider": provider,
             "name": active_name,
             "use_gemini": is_gemini,
-            "gemini_model": getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite"),
+            "gemini_model": getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite"),
             "has_gemini_key": _has_gemini_key(),
             "use_groq": is_groq,
             "groq_model": getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b"),
@@ -149,6 +157,13 @@ async def _broadcast(payload: Dict[str, Any]) -> None:
 def broadcast_state_threadsafe() -> None:
     if _loop and _loop.is_running():
         payload = _get_current_state_payload()
+        asyncio.run_coroutine_threadsafe(_broadcast(payload), _loop)
+
+
+def broadcast_mouth_threadsafe(level: float) -> None:
+    """Ultra-lightweight 25Hz mouth amplitude frame (~30 bytes, zero telemetry cost)."""
+    if _loop and _loop.is_running() and _clients:
+        payload = {"type": "mouth", "level": round(max(0.0, min(1.0, float(level))), 3)}
         asyncio.run_coroutine_threadsafe(_broadcast(payload), _loop)
 
 
@@ -250,7 +265,7 @@ async def _state_broadcaster():
                 if serialized != last_state:
                     last_state = serialized
                     await _broadcast(payload)
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.12)
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -567,6 +582,9 @@ EDITABLE_CONFIG: Dict[str, tuple] = {
     "TTS_USE_GEMINI": (bool, None, None),
     "GEMINI_TTS_MODEL": (str, 1, 120),
     "GEMINI_TTS_VOICE": (str, 1, 40),
+    "TTS_USE_EDGE": (bool, None, None),
+    "EDGE_TTS_VOICE_EN": (str, 1, 60),
+    "EDGE_TTS_VOICE_AR": (str, 1, 60),
     "USE_GROQ": (bool, None, None),
     "GROQ_MODEL": (str, 1, 120),
     "STT_USE_GROQ": (bool, None, None),
@@ -1267,17 +1285,19 @@ AVAILABLE_GROQ_MODELS: List[str] = [
     "openai/gpt-oss-120b",
 ]
 
-# Gemini 2.5 Flash-Lite is the fast/cheap default for a Pi-hosted robot.
+# Gemini 3.5 Flash-Lite is the fast/cheap default for a Pi-hosted robot
+# (2.5 models return 404 for new API keys).
 AVAILABLE_GEMINI_MODELS: List[str] = [
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
 ]
 
 
 @require_auth
 async def _api_model_get(request: web.Request) -> web.Response:
-    gemini_model = getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite")
+    gemini_model = getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
     groq_model = getattr(config, "GROQ_MODEL", "openai/gpt-oss-20b")
     local_path = getattr(config, "MODEL_PATH", "models/model.gguf")
     local_file = os.path.basename(local_path) if local_path else "model.gguf"
@@ -1359,6 +1379,7 @@ async def _api_model_post(request: web.Request) -> web.Response:
     if new_key is not None and isinstance(new_key, str) and new_key.strip():
         if provider == "gemini":
             os.environ["GEMINI_API_KEY"] = new_key.strip()
+            config.GEMINI_API_KEY = new_key.strip()
             _persist_env_key("GEMINI_API_KEY", new_key.strip())
         else:
             os.environ["GROQ_API_KEY"] = new_key.strip()
@@ -1377,7 +1398,7 @@ async def _api_model_post(request: web.Request) -> web.Response:
         val = raw_model.strip()
         target_groq_model = f"openai/{val}" if val in ("gpt-oss-20b", "gpt-oss-120b", "gpt-oss-safeguard-20b") else val
 
-    target_gemini_model = getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite")
+    target_gemini_model = getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite")
     raw_gemini = body.get("gemini_model")
     if raw_gemini and isinstance(raw_gemini, str) and raw_gemini.strip():
         target_gemini_model = raw_gemini.strip()
@@ -1597,9 +1618,31 @@ async def _dash_shell(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+_FACE_ALLOWED_EXTS = {".html", ".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".json", ".woff2"}
+
+
+async def _face_redirect(request: web.Request) -> web.Response:
+    raise web.HTTPFound("/face/")
+
+
+async def _face_asset(request: web.Request) -> web.StreamResponse:
+    name = (request.match_info.get("name") or "index.html").lstrip("/")
+    if not name:
+        name = "index.html"
+    ui_dir = os.path.abspath(os.path.join(config.BASE_DIR, "ui"))
+    target = os.path.abspath(os.path.join(ui_dir, name))
+    ext = os.path.splitext(target)[1].lower()
+    if not target.startswith(ui_dir + os.sep) or ext not in _FACE_ALLOWED_EXTS or not os.path.isfile(target):
+        return web.Response(status=404, text="Not found")
+    return web.FileResponse(target, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
+
+
 def _build_dash_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", _dash_index)
+    app.router.add_get("/face", _face_redirect)
+    app.router.add_get("/face/", _face_asset)
+    app.router.add_get("/face/{name:.+}", _face_asset)
     app.router.add_get("/login", _dash_login_page)
     app.router.add_get("/dash/", _dash_page)
     app.router.add_post("/api/login", _api_login)

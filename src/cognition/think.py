@@ -7,6 +7,7 @@ from src.speech.prosody import prosody_stream
 from src.ui import events as _events
 
 _THINK_PROMPT = """You are Karma, observing the room. Produce a brief casual remark, or [silence] if nothing notable is happening.
+If your remark is in Arabic, write natural Egyptian Arabic with full Egyptian colloquial tashkeel (تشكيل كامل على كل كلمة).
 
 Respond with JSON:
 {

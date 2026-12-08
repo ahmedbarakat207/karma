@@ -14,7 +14,6 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 from src.config import SilenceStderrFD
 
 with SilenceStderrFD():
-    from sentence_transformers import SentenceTransformer
     from src import config
     from src.audio.pipeline import run_audio
     from src.cognition.engine import create_engine, create_switchable_engine
@@ -30,24 +29,46 @@ with SilenceStderrFD():
     from src.vision.pipeline import run_vision
 
 
+def _resolve_embedder(embedder):
+    """Accept either a SentenceTransformer instance or a [embedder] box."""
+    if isinstance(embedder, list):
+        return embedder[0] if embedder else None
+    return embedder
+
+
 def cognition_loop(memory, engine, stop_event, tts, store, embedder, speaking_event):
     config.log_debug("[main] Cognition loop started.")
     last_quiet = 0.0
     while not stop_event.is_set():
         try:
+            emb = _resolve_embedder(embedder)
             state = memory.consciousness
-            if state.prediction_error > 0.7:
-                think_immediately(memory, engine, tts, store, embedder, urgency="HIGH", speaking_event=speaking_event)
-            elif memory.is_user_speaking() or memory.unhandled_speech(0):
-                run_interaction_response(memory, engine, tts, store=store, embedder=embedder)
+            busy_voice = bool(
+                (speaking_event and speaking_event.is_set())
+                or getattr(internal_state, "is_playing_audio", False)
+                or getattr(internal_state, "is_user_speaking", False)
+                or memory.is_user_speaking()
+            )
+            if memory.unhandled_speech(0):
+                run_interaction_response(memory, engine, tts, store=store, embedder=emb)
+            elif not busy_voice and state.prediction_error > 0.7:
+                think_immediately(memory, engine, tts, store, emb, urgency="HIGH", speaking_event=speaking_event)
             else:
                 # Fast poll (wakeable) so a new utterance starts LLM work in
-                # ~0.2s instead of up to 2.0s. Quiet thoughts stay ~1/min via
-                # time gate rather than per-poll probability.
-                stop_event.wait(0.2)
-                if time.time() - last_quiet >= 60.0 and random.random() < 0.02:
-                    last_quiet = time.time()
-                    think_quietly(memory, engine, store, embedder)
+                # <=0.1s. Quiet idle thoughts only fire when truly idle (never
+                # mid-conversation or within 45s of spoken audio).
+                stop_event.wait(0.10)
+                now_t = time.time()
+                since_spoken = now_t - float(getattr(internal_state, "last_audio_played_time", 0.0) or 0.0)
+                since_heard = now_t - float(getattr(internal_state, "last_user_speech_time", 0.0) or 0.0)
+                if (not busy_voice
+                        and not getattr(internal_state, "is_thinking", False)
+                        and since_spoken >= 45.0
+                        and since_heard >= 45.0
+                        and (now_t - last_quiet) >= 60.0
+                        and random.random() < 0.02):
+                    last_quiet = now_t
+                    think_quietly(memory, engine, store, emb)
         except Exception as e:
             config.log_debug(f"[main] cognition loop error: {e}")
             try:
@@ -103,14 +124,20 @@ def main():
     interrupt_event = threading.Event()
     consolidation_lock = threading.Lock()
 
+    # Always run the face/kiosk WebSocket server so browser tabs (/face/) and
+    # Electron kiosks both receive live state updates, even with --no-electron.
+    try:
+        from src.ui.server import start_ui_server
+        start_ui_server(
+            host=getattr(config, "UI_WS_HOST", "127.0.0.1"),
+            port=getattr(config, "UI_WS_PORT", 8765)
+        )
+    except Exception as e:
+        config.log_debug(f"[main] UI WS server init note: {e}")
+
     electron_proc = None
     if getattr(config, "USE_ELECTRON", True):
         try:
-            from src.ui.server import start_ui_server
-            start_ui_server(
-                host=getattr(config, "UI_WS_HOST", "127.0.0.1"),
-                port=getattr(config, "UI_WS_PORT", 8765)
-            )
             ui_dir = os.path.join(config.BASE_DIR, "ui")
             if os.path.isdir(ui_dir):
                 import shutil
@@ -120,11 +147,14 @@ def main():
                 # windows that each burn ~30% CPU and starve the LLM.
                 # (Bracket in pattern avoids matching our own command line.)
                 try:
+                    # Bracket trick on first char of basename avoids matching pkill's own cmdline.
+                    abs_ui = os.path.abspath(ui_dir)
+                    pat = f"app-path={abs_ui[:-1]}[{abs_ui[-1]}]" if abs_ui else "app-path=.*[/]ui"
                     subprocess.run(
-                        ["pkill", "-f", "app-path=/home/karma[/]karma/ui"],
+                        ["pkill", "-f", pat],
                         capture_output=True, timeout=5,
                     )
-                    time.sleep(1.0)
+                    time.sleep(0.5)
                 except Exception as e:
                     config.log_debug(f"[main] stale UI reap note: {e}")
                 electron_bin = shutil.which("electron")
@@ -173,20 +203,34 @@ def main():
     except Exception as e:
         config.log_debug(f"[main] engine load note: {e}")
 
-    embedder = None
-    try:
-        embed_model_path = getattr(config, "EMBED_MODEL_PATH", config.EMBED_MODEL_NAME)
-        config.log_debug(f"[main] loading semantic embedding model from {embed_model_path}...")
-        embedder = SentenceTransformer(embed_model_path)
-    except Exception as e:
-        config.log_debug(f"[main] embedder load note: {e}")
+    # Load SentenceTransformer off the startup path (~36s on Pi 4B):
+    # face, dashboard, mic, and Gemini cognition come online in ~2-3s,
+    # and semantic memory/RAG activates as soon as the embedder finishes.
+    embedder_box = [None]
+
+    def _load_embedder_bg():
+        try:
+            embed_model_path = getattr(config, "EMBED_MODEL_PATH", config.EMBED_MODEL_NAME)
+            config.log_debug(f"[main] loading semantic embedding model in background from {embed_model_path}...")
+            with SilenceStderrFD():
+                from sentence_transformers import SentenceTransformer
+                emb = SentenceTransformer(embed_model_path)
+            embedder_box[0] = emb
+            try:
+                from src.ui.server import set_runtime
+                set_runtime(embedder=emb)
+            except Exception:
+                pass
+            config.log_debug("[main] semantic embedding model ready.")
+        except Exception as e:
+            config.log_debug(f"[main] embedder load note: {e}")
 
     store = MemoryStore()
     memory = WorkingMemory()
 
     try:
         from src.ui.server import set_runtime, set_inject_memory
-        set_runtime(store, embedder, engine=engine)
+        set_runtime(store, None, engine=engine)
         set_inject_memory(memory)
     except Exception as e:
         config.log_debug(f"[main] dashboard runtime note: {e}")
@@ -226,11 +270,13 @@ def main():
     except Exception as e:
         config.log_debug(f"[main] TTS load note: {e}")
 
-    # Warm the Gemini SDK/clients off the startup path so the first reply
-    # doesn't pay the one-time ~2-3s import + client construction cost.
+    # Warm the Gemini SDK/clients and semantic embedder off the startup path
+    # so boot takes ~2-3s on Pi 4B and the very first turn is already cloud-fast.
     try:
         threading.Thread(target=_warm_cloud_clients, args=(engine, tts),
                          daemon=True, name="cloud_warmup").start()
+        threading.Thread(target=_load_embedder_bg,
+                         daemon=True, name="embedder_loader").start()
     except Exception:
         pass
 
@@ -238,7 +284,7 @@ def main():
     def do_sleep():
         if consolidation_lock.acquire(blocking=False):
             try:
-                consolidate(memory, engine, embedder, store, tts=tts)
+                consolidate(memory, engine, _resolve_embedder(embedder_box), store, tts=tts)
             finally:
                 consolidation_lock.release()
 
@@ -323,7 +369,7 @@ def main():
         threading.Thread(target=run_audio, args=(memory, stop_event, speaking_event, interrupt_event),
                          daemon=True, name="audio_streamer"),
         threading.Thread(target=cognition_loop,
-                         args=(memory, engine, stop_event, tts, store, embedder, speaking_event),
+                         args=(memory, engine, stop_event, tts, store, embedder_box, speaking_event),
                          daemon=True, name="cognition"),
         threading.Thread(target=run_idle_watcher, args=(memory, stop_event, do_sleep),
                          daemon=True, name="idle_watcher"),
