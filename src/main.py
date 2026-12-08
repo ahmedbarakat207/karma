@@ -369,9 +369,21 @@ def main():
         except Exception:
             pass
 
+    def _audio_entry():
+        try:
+            from src.audio.gemini_live import gemini_live_available, run_gemini_live_audio
+            if gemini_live_available():
+                handled = run_gemini_live_audio(
+                    memory, stop_event, speaking_event, interrupt_event, tts=tts
+                )
+                if handled or stop_event.is_set():
+                    return
+        except Exception as le:
+            config.log_debug(f"[main] Gemini Live fallback note: {le}")
+        run_audio(memory, stop_event, speaking_event, interrupt_event)
+
     threads = [
-        threading.Thread(target=run_audio, args=(memory, stop_event, speaking_event, interrupt_event),
-                         daemon=True, name="audio_streamer"),
+        threading.Thread(target=_audio_entry, daemon=True, name="audio_streamer"),
         threading.Thread(target=cognition_loop,
                          args=(memory, engine, stop_event, tts, store, embedder_box, speaking_event),
                          daemon=True, name="cognition"),
@@ -386,11 +398,18 @@ def main():
         t.start()
 
     try:
+        from src.audio.gemini_live import gemini_live_available as _live_avail
+        _live_on = _live_avail()
+    except Exception:
+        _live_on = False
+    try:
         _prov = getattr(engine, "active_provider", None) if engine is not None else None
         _name = getattr(engine, "active_model_name", "") if engine is not None else ""
     except Exception:
         _prov, _name = None, ""
-    if _prov in ("gemini", "groq"):
+    if _live_on:
+        cloud_note = f" [Gemini Live: {getattr(config, 'GEMINI_LIVE_MODEL', 'gemini-3.1-flash-live-preview')}]"
+    elif _prov in ("gemini", "groq"):
         cloud_note = f" [{_prov.capitalize()}: {_name}]"
     else:
         cloud_note = ""

@@ -607,3 +607,41 @@ def test_arabic_tashkeel_preserved_end_to_end():
     diacritics = [c for c in spoken if ("\u064B" <= c <= "\u065F" or c == "\u0670")]
     assert len(diacritics) >= 15
     assert "أَهْلًا" in spoken and "إِزَّيَّك" in spoken
+
+
+def test_gemini_live_availability_and_lip_sync(monkeypatch):
+    import numpy as np
+    from src.audio.gemini_live import (
+        gemini_live_available,
+        _build_live_system_instruction,
+        _LiveAudioPlayer,
+    )
+    from src.memory.working import WorkingMemory
+    from src.state import internal_state
+
+    _clear_keys(monkeypatch)
+    assert gemini_live_available() is False
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(config, "GEMINI_LIVE_ENABLED", True)
+    monkeypatch.setattr(config, "USE_GEMINI", True)
+    assert gemini_live_available() is True
+
+    monkeypatch.setattr(config, "GEMINI_LIVE_ENABLED", False)
+    assert gemini_live_available() is False
+
+    mem = WorkingMemory()
+    mem.add_conversation("أهلا", "أهلا بيك يا صاحبي!")
+    inst = _build_live_system_instruction(mem)
+    assert "Egyptian Arabic" in inst
+    assert "أهلا بيك يا صاحبي!" in inst
+
+    # Test real-time RMS mouth lip-sync calculation without opening audio hardware.
+    player = _LiveAudioPlayer.__new__(_LiveAudioPlayer)
+    player._peak_rms = 0.12
+    loud_pcm = (np.ones(960, dtype=np.int16) * 16000).tobytes()
+    player._update_lip_sync(loud_pcm)
+    assert internal_state.mouth_open > 0.5
+    silent_pcm = np.zeros(960, dtype=np.int16).tobytes()
+    player._update_lip_sync(silent_pcm)
+    assert internal_state.mouth_open == 0.0

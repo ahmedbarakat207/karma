@@ -194,6 +194,11 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
 GEMINI_API_VERSION = os.environ.get("GEMINI_API_VERSION", "v1beta").strip()
 # Single-attempt cloud timeout; fallbacks kick in immediately on failure.
 GEMINI_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "10.0"))
+# Gemini Live API (real-time native audio-in -> audio-out WebSocket):
+# ~0.4-0.8s latency, native Egyptian Arabic + English speech, near-zero Pi CPU.
+GEMINI_LIVE_ENABLED = _env_bool("GEMINI_LIVE_ENABLED", True)
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview").strip()
+GEMINI_LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE", "Puck").strip()
 # Native LCD resolution. The 7" panel on this unit is 1024x600 — the old
 # 800x480 assumptions left console content cut off on the right/bottom.
 # UI_WIDTH/UI_HEIGHT are the *design* resolution (logical canvas). The
