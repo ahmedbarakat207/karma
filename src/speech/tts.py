@@ -1154,18 +1154,24 @@ class TTSEngine:
         import edge_tts
 
         arabic = is_arabic(text)
-        voice = (
-            getattr(config, "EDGE_TTS_VOICE_AR", "ar-EG-ShakirNeural")
+        primary_voice = (
+            getattr(config, "EDGE_TTS_VOICE_AR", "ar-EG-SalmaNeural")
             if arabic else getattr(config, "EDGE_TTS_VOICE_EN", "en-US-AvaNeural")
+        )
+        # Keep a fast secondary voice so a slow/stalled Microsoft TTS node
+        # automatically fails over instead of dropping speech.
+        alt_voice = (
+            ("ar-EG-ShakirNeural" if primary_voice == "ar-EG-SalmaNeural" else "ar-EG-SalmaNeural")
+            if arabic else ("en-US-AriaNeural" if primary_voice == "en-US-AvaNeural" else "en-US-AvaNeural")
         )
         pct = int(round((max(0.75, min(1.30, float(speed or 1.0))) - 1.0) * 100))
         rate_str = f"{pct:+d}%"
-        timeout = float(getattr(config, "EDGE_TTS_TIMEOUT", 12.0))
+        timeout = float(getattr(config, "EDGE_TTS_TIMEOUT", 10.0))
         t0 = time.time()
 
-        async def _fetch_mp3() -> bytes:
+        async def _fetch_mp3(v_name: str) -> bytes:
             out = bytearray()
-            comm = edge_tts.Communicate(text, voice=voice, rate=rate_str)
+            comm = edge_tts.Communicate(text, voice=v_name, rate=rate_str)
             async for msg in comm.stream():
                 if self.interrupt_event and self.interrupt_event.is_set():
                     return b""
@@ -1173,11 +1179,18 @@ class TTSEngine:
                     out.extend(msg["data"])
             return bytes(out)
 
-        try:
-            mp3_bytes = asyncio.run(asyncio.wait_for(_fetch_mp3(), timeout=timeout))
-        except Exception as e:
-            config.log_debug(f"[speech] Edge TTS fetch note ({voice}): {e}")
-            return None
+        voice = primary_voice
+        mp3_bytes = b""
+        for candidate_voice in (primary_voice, alt_voice):
+            try:
+                mp3_bytes = asyncio.run(asyncio.wait_for(_fetch_mp3(candidate_voice), timeout=timeout))
+                if mp3_bytes:
+                    voice = candidate_voice
+                    break
+            except Exception as e:
+                config.log_debug(f"[speech] Edge TTS fetch note ({candidate_voice}): {type(e).__name__}: {e}")
+                if self.interrupt_event and self.interrupt_event.is_set():
+                    return None
 
         if not mp3_bytes:
             return None

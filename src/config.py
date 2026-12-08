@@ -366,8 +366,8 @@ GEMINI_TTS_MAX_CHARS = int(os.environ.get("GEMINI_TTS_MAX_CHARS", "500"))
 # Edge neural TTS fallback (free, unlimited, native Egyptian Arabic + English).
 TTS_USE_EDGE = _env_bool("TTS_USE_EDGE", True)
 EDGE_TTS_VOICE_EN = os.environ.get("EDGE_TTS_VOICE_EN", "en-US-AvaNeural").strip()
-EDGE_TTS_VOICE_AR = os.environ.get("EDGE_TTS_VOICE_AR", "ar-EG-ShakirNeural").strip()
-EDGE_TTS_TIMEOUT = float(os.environ.get("EDGE_TTS_TIMEOUT", "12.0"))
+EDGE_TTS_VOICE_AR = os.environ.get("EDGE_TTS_VOICE_AR", "ar-EG-SalmaNeural").strip()
+EDGE_TTS_TIMEOUT = float(os.environ.get("EDGE_TTS_TIMEOUT", "10.0"))
 # In-memory synth cache (repeated greetings etc. skip synthesis entirely).
 TTS_CACHE_SIZE = int(os.environ.get("TTS_CACHE_SIZE", "32"))
 # Coalesce short cloud TTS replies into one cohesive clip (natural intonation,

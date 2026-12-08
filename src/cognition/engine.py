@@ -117,6 +117,8 @@ def clean_companion_reply(text: str, user_input: Optional[str] = None) -> str:
     # Strip bilingual / translation leakage
     is_ar_user = any('\u0600' <= ch <= '\u06FF' for ch in user_input) if user_input else False
     if is_ar_user:
+        # Guard against stray Hebrew yod (י) LLM slip inside diacritized Arabic.
+        text = text.replace("\u05d9", "ي")
         m = re.search(r'\*?بالعامية(?: المصرية)?:\*?\s*(.+)$', text, flags=re.DOTALL | re.IGNORECASE)
         if m:
             text = m.group(1).strip()
