@@ -71,13 +71,30 @@ def _bcast_mouth(level: float) -> None:
         pass
 
 
+def _resample_int16_mono(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Fast pure-NumPy mono int16 resampler (handles 48k/44.1k Pi USB mics -> 16k
+    and 24k Live audio -> 44.1k/48k Pi DACs with zero scipy dependency)."""
+    if not pcm or src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0:
+        return pcm
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable < 4:
+        return pcm
+    arr = np.frombuffer(pcm[:usable], dtype=np.int16).astype(np.float32)
+    n_out = max(1, int(round(len(arr) * float(dst_rate) / float(src_rate))))
+    x_old = np.linspace(0.0, 1.0, len(arr), dtype=np.float32)
+    x_new = np.linspace(0.0, 1.0, n_out, dtype=np.float32)
+    out = np.clip(np.interp(x_new, x_old, arr), -32768.0, 32767.0).astype(np.int16)
+    return out.tobytes()
+
+
 class _LiveAudioPlayer:
     """Low-latency streaming 24 kHz mono int16 PCM player with 25 Hz RMS lip-sync.
 
     - macOS: ``sounddevice.RawOutputStream`` @ 24 kHz mono int16 (native CoreAudio).
     - Linux / Raspberry Pi 4B: streams raw PCM into ``paplay`` (non-HDMI sink)
       or ``aplay`` (non-HDMI ALSA device) so HDMI never blanks the 7" LCD,
-      falling back to non-HDMI ``sounddevice``.
+      probing each candidate to verify it stays alive and automatically failing
+      over to the next device or resampled 44.1/48 kHz ``sounddevice``.
     """
 
     def __init__(self, tts: Optional[Any] = None,
@@ -92,6 +109,11 @@ class _LiveAudioPlayer:
         self._last_end_time: float = 0.0
         self._proc: Optional[subprocess.Popen] = None
         self._sd_stream: Optional[Any] = None
+        self._sd_rate: int = OUT_SAMPLE_RATE
+        self._sd_channels: int = 1
+        self._backend_name: str = ""
+        self._bad_backends: set = set()
+        self._logged_backend: bool = False
         self._proc_lock = threading.Lock()
         self._peak_rms: float = 0.12
         self._thread = threading.Thread(
@@ -158,8 +180,31 @@ class _LiveAudioPlayer:
             _bcast_mouth(0.0)
             _bcast_state()
 
+    def _verify_proc_alive(self, proc: subprocess.Popen, label: str) -> bool:
+        """Confirm paplay/aplay didn't exit immediately with an audio-device error."""
+        time.sleep(0.05)
+        rc = proc.poll()
+        if rc is None:
+            return True
+        err = ""
+        try:
+            if proc.stderr:
+                err = proc.stderr.read().decode(errors="ignore").strip().replace("\n", " ")[:120]
+        except Exception:
+            pass
+        print(f"[live-audio] backend {label} exited immediately (rc={rc}): {err}", file=sys.stderr)
+        self._bad_backends.add(label)
+        return False
+
     def _open_backend_locked(self) -> bool:
-        if self._proc is not None or self._sd_stream is not None:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        if self._proc is not None:
+            # Previously opened process died asynchronously — mark bad & fail over.
+            if self._backend_name:
+                self._bad_backends.add(self._backend_name)
+            self._close_backend_locked()
+        if self._sd_stream is not None:
             return True
 
         # Linux / Raspberry Pi 4B: prefer paplay/aplay on verified non-HDMI sink
@@ -176,26 +221,39 @@ class _LiveAudioPlayer:
                     alsa_devs = self._tts._find_best_alsa_devices()
                 except Exception:
                     alsa_devs = []
+
             if pulse_sink and shutil.which("paplay"):
-                try:
-                    self._proc = subprocess.Popen(
-                        [
-                            "paplay", "--raw",
-                            f"--rate={OUT_SAMPLE_RATE}",
-                            "--channels=1", "--format=s16le",
-                            "--device", pulse_sink,
-                        ],
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    return True
-                except Exception as e:
-                    config.log_debug(f"[live-audio] paplay open note: {e}")
-                    self._proc = None
+                label = f"paplay:{pulse_sink}"
+                if label not in self._bad_backends:
+                    try:
+                        proc = subprocess.Popen(
+                            [
+                                "paplay", "--raw",
+                                f"--rate={OUT_SAMPLE_RATE}",
+                                "--channels=1", "--format=s16le",
+                                "--device", pulse_sink,
+                            ],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                        )
+                        if self._verify_proc_alive(proc, label):
+                            self._proc = proc
+                            self._backend_name = label
+                            if not self._logged_backend:
+                                self._logged_backend = True
+                                print(f"[live-audio] streaming output via {label}")
+                            return True
+                    except Exception as e:
+                        print(f"[live-audio] {label} error: {e}", file=sys.stderr)
+                        self._bad_backends.add(label)
+
             if shutil.which("aplay"):
                 devs = alsa_devs or (["default"] if getattr(config, "ALLOW_HDMI_AUDIO", False) else [])
                 for dev in devs:
+                    label = f"aplay:{dev}"
+                    if label in self._bad_backends:
+                        continue
                     try:
                         cmd = [
                             "aplay", "-q", "-t", "raw",
@@ -203,39 +261,66 @@ class _LiveAudioPlayer:
                         ]
                         if dev != "default":
                             cmd += ["-D", dev]
-                        self._proc = subprocess.Popen(
+                        proc = subprocess.Popen(
                             cmd,
                             stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
                         )
-                        return True
-                    except Exception:
-                        self._proc = None
+                        if self._verify_proc_alive(proc, label):
+                            self._proc = proc
+                            self._backend_name = label
+                            if not self._logged_backend:
+                                self._logged_backend = True
+                                print(f"[live-audio] streaming output via {label}")
+                            return True
+                    except Exception as e:
+                        print(f"[live-audio] {label} error: {e}", file=sys.stderr)
+                        self._bad_backends.add(label)
 
-        # macOS (native CoreAudio) or non-HDMI sounddevice fallback
-        try:
-            sd_dev = None
-            if sys.platform.startswith("linux"):
+        # macOS (native CoreAudio) or non-HDMI sounddevice fallback (try 24k mono,
+        # then device native 48k/44.1k stereo for Pi USB DACs that reject 24k mono).
+        sd_dev = None
+        if sys.platform.startswith("linux"):
+            try:
                 for idx, d in enumerate(sd.query_devices()):
                     if d.get("max_output_channels", 0) > 0:
                         n = d.get("name", "").lower()
                         if any(k in n for k in ("usb", "uac", "dac", "speaker", "headphone", "analog", "bcm2835")) and "hdmi" not in n:
                             sd_dev = idx
                             break
-            self._sd_stream = sd.RawOutputStream(
-                samplerate=OUT_SAMPLE_RATE,
-                channels=1,
-                dtype="int16",
-                blocksize=OUT_FRAME_BYTES // 2,
-                device=sd_dev,
-            )
-            self._sd_stream.start()
-            return True
-        except Exception as e:
-            config.log_debug(f"[live-audio] sounddevice open note: {e}")
-            self._sd_stream = None
-            return False
+            except Exception:
+                pass
+            if sd_dev is None and not getattr(config, "ALLOW_HDMI_AUDIO", False):
+                print("[live-audio] no non-HDMI audio output device found!", file=sys.stderr)
+                return False
+
+        combos = [(OUT_SAMPLE_RATE, 1), (48000, 2), (44100, 2), (48000, 1), (44100, 1)]
+        for rate, ch in combos:
+            label = f"sd:{sd_dev}@{rate}x{ch}"
+            if label in self._bad_backends:
+                continue
+            try:
+                st = sd.RawOutputStream(
+                    samplerate=rate,
+                    channels=ch,
+                    dtype="int16",
+                    blocksize=int(rate * 0.04),
+                    device=sd_dev,
+                )
+                st.start()
+                self._sd_stream = st
+                self._sd_rate = rate
+                self._sd_channels = ch
+                self._backend_name = label
+                if not self._logged_backend:
+                    self._logged_backend = True
+                    print(f"[live-audio] streaming output via {label}")
+                return True
+            except Exception as e:
+                config.log_debug(f"[live-audio] {label} note: {e}")
+                self._bad_backends.add(label)
+        return False
 
     def _close_backend_locked(self) -> None:
         if self._proc is not None:
@@ -282,7 +367,8 @@ class _LiveAudioPlayer:
         # pad 80ms silence so the speaker finishes cleanly without a click.
         if self._sd_stream is not None:
             try:
-                self._sd_stream.write(bytes(OUT_FRAME_BYTES * 2))
+                pad_bytes = int(self._sd_rate * 0.08) * 2 * self._sd_channels
+                self._sd_stream.write(bytes(pad_bytes))
             except Exception:
                 self._close_backend_locked()
 
@@ -343,17 +429,29 @@ class _LiveAudioPlayer:
 
             self._update_lip_sync(item)
             with self._proc_lock:
-                if not self._open_backend_locked():
-                    continue
-                try:
-                    if self._proc is not None and self._proc.stdin is not None:
-                        self._proc.stdin.write(item)
-                        self._proc.stdin.flush()
-                    elif self._sd_stream is not None:
-                        self._sd_stream.write(item)
-                except Exception as e:
-                    config.log_debug(f"[live-audio] write note: {e}")
-                    self._close_backend_locked()
+                for _attempt in range(3):
+                    if not self._open_backend_locked():
+                        break
+                    try:
+                        if self._proc is not None and self._proc.stdin is not None:
+                            self._proc.stdin.write(item)
+                            self._proc.stdin.flush()
+                            break
+                        elif self._sd_stream is not None:
+                            out_bytes = item
+                            if self._sd_rate != OUT_SAMPLE_RATE:
+                                out_bytes = _resample_int16_mono(out_bytes, OUT_SAMPLE_RATE, self._sd_rate)
+                            if self._sd_channels == 2:
+                                usable = len(out_bytes) - (len(out_bytes) % 2)
+                                mono = np.frombuffer(out_bytes[:usable], dtype=np.int16)
+                                out_bytes = np.column_stack((mono, mono)).flatten().tobytes()
+                            self._sd_stream.write(out_bytes)
+                            break
+                    except Exception as e:
+                        print(f"[live-audio] write failed on {self._backend_name}: {e}; trying fallback", file=sys.stderr)
+                        if self._backend_name:
+                            self._bad_backends.add(self._backend_name)
+                        self._close_backend_locked()
 
         with self._proc_lock:
             self._close_backend_locked()
@@ -431,36 +529,68 @@ def run_gemini_live_audio(memory, stop_event: threading.Event,
     mic_stop = threading.Event()
 
     # Dedicated USB-resilient mic capture thread (never blocks asyncio loop).
+    # Automatically opens at 16 kHz OR the USB mic's native rate (e.g. 48/44.1 kHz
+    # on Raspberry Pi 4B ALSA) and resamples to 16 kHz int16 on the fly.
     def _mic_capture() -> None:
-        def _cb(indata, frames, time_info, status):
-            raw = bytes(indata)
-            try:
-                mic_q.put_nowait(raw)
-            except queue.Full:
-                try:
-                    mic_q.get_nowait()
-                    mic_q.put_nowait(raw)
-                except Exception:
-                    pass
-
+        mic_err_logged = False
         while not stop_event.is_set() and not mic_stop.is_set():
+            rates_to_try = [IN_SAMPLE_RATE]
             try:
-                with sd.RawInputStream(
-                    samplerate=IN_SAMPLE_RATE,
-                    channels=1,
-                    dtype="int16",
-                    blocksize=IN_BLOCK_SIZE,
-                    callback=_cb,
-                ):
-                    config.log_debug(
-                        f"[live] mic streaming @ {IN_SAMPLE_RATE} Hz "
-                        f"(model={primary_model}, voice={voice_name}, "
-                        f"barge_in={getattr(config, 'BARGE_IN_ENABLED', False)})"
-                    )
-                    while not stop_event.is_set() and not mic_stop.is_set():
-                        time.sleep(0.1)
-            except Exception as e:
-                config.log_debug(f"[live] mic stream error (retrying in 2s): {e}")
+                dev_info = sd.query_devices(kind="input")
+                nat = int(round(float(dev_info.get("default_samplerate", 0) or 0)))
+                if nat and nat not in rates_to_try:
+                    rates_to_try.append(nat)
+            except Exception:
+                pass
+            for r in (48000, 44100):
+                if r not in rates_to_try:
+                    rates_to_try.append(r)
+
+            opened = False
+            last_err = None
+            for cap_rate in rates_to_try:
+                cap_block = max(256, int(round(IN_BLOCK_SIZE * cap_rate / IN_SAMPLE_RATE)))
+
+                def _make_cb(sr_in: int):
+                    def _cb(indata, frames, time_info, status):
+                        raw = bytes(indata)
+                        if sr_in != IN_SAMPLE_RATE:
+                            raw = _resample_int16_mono(raw, sr_in, IN_SAMPLE_RATE)
+                        try:
+                            mic_q.put_nowait(raw)
+                        except queue.Full:
+                            try:
+                                mic_q.get_nowait()
+                                mic_q.put_nowait(raw)
+                            except Exception:
+                                pass
+                    return _cb
+
+                try:
+                    with sd.RawInputStream(
+                        samplerate=cap_rate,
+                        channels=1,
+                        dtype="int16",
+                        blocksize=cap_block,
+                        callback=_make_cb(cap_rate),
+                    ):
+                        opened = True
+                        mic_err_logged = False
+                        print(
+                            f"[live] mic streaming @ {cap_rate} Hz -> {IN_SAMPLE_RATE} Hz "
+                            f"(model={primary_model}, voice={voice_name}, "
+                            f"barge_in={getattr(config, 'BARGE_IN_ENABLED', False)})"
+                        )
+                        while not stop_event.is_set() and not mic_stop.is_set():
+                            time.sleep(0.1)
+                    break
+                except Exception as e:
+                    last_err = e
+                    continue
+            if not opened:
+                if not mic_err_logged:
+                    mic_err_logged = True
+                    print(f"[live] mic stream error (retrying in 2s): {last_err}", file=sys.stderr)
                 stop_event.wait(2.0)
 
     mic_thread = threading.Thread(target=_mic_capture, daemon=True, name="gemini_live_mic")
@@ -474,23 +604,30 @@ def run_gemini_live_audio(memory, stop_event: threading.Event,
         nonlocal ran_any_session, consecutive_failures
         client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
         sys_inst = _build_live_system_instruction(memory)
-        live_cfg = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
+        cfg_kwargs = {
+            "response_modalities": ["AUDIO"],
+            "speech_config": types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
                 )
             ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-            realtime_input_config=types.RealtimeInputConfig(
+            "system_instruction": types.Content(parts=[types.Part(text=sys_inst)]),
+        }
+        try:
+            cfg_kwargs["input_audio_transcription"] = types.AudioTranscriptionConfig()
+            cfg_kwargs["output_audio_transcription"] = types.AudioTranscriptionConfig()
+        except Exception:
+            pass
+        try:
+            cfg_kwargs["realtime_input_config"] = types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
                     silence_duration_ms=350,
                 )
-            ),
-            system_instruction=types.Content(parts=[types.Part(text=sys_inst)]),
-        )
+            )
+        except Exception:
+            pass
+        live_cfg = types.LiveConnectConfig(**cfg_kwargs)
 
         async with client.aio.live.connect(model=model_name, config=live_cfg) as session:
             ran_any_session = True
@@ -701,9 +838,10 @@ def run_gemini_live_audio(memory, stop_event: threading.Event,
                 asyncio.run(_run_session(model_name))
             except Exception as e:
                 consecutive_failures += 1
-                config.log_debug(
-                    f"[live] session note ({model_name}, fail #{consecutive_failures}): "
-                    f"{type(e).__name__}: {str(e)[:160]}"
+                print(
+                    f"[live] session error ({model_name}, fail #{consecutive_failures}): "
+                    f"{type(e).__name__}: {str(e)[:200]}",
+                    file=sys.stderr,
                 )
                 internal_state.set_thinking(False)
                 internal_state.set_user_speaking(False)

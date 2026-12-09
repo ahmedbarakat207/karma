@@ -645,3 +645,28 @@ def test_gemini_live_availability_and_lip_sync(monkeypatch):
     silent_pcm = np.zeros(960, dtype=np.int16).tobytes()
     player._update_lip_sync(silent_pcm)
     assert internal_state.mouth_open == 0.0
+
+
+def test_gemini_live_pi4b_resample_and_dead_backend_failover():
+    import numpy as np
+    from unittest.mock import MagicMock
+    from src.audio.gemini_live import _resample_int16_mono, _LiveAudioPlayer
+
+    # 48 kHz Pi USB mic frame (1536 samples = 32 ms) -> 16 kHz (512 samples)
+    pcm48 = (np.sin(np.linspace(0, 6.28, 1536)) * 12000).astype(np.int16).tobytes()
+    pcm16 = _resample_int16_mono(pcm48, 48000, 16000)
+    assert len(pcm16) == 512 * 2
+
+    # 24 kHz Live audio -> 48 kHz Pi DAC (2x length)
+    pcm24 = (np.ones(960, dtype=np.int16) * 5000).tobytes()
+    pcm48_out = _resample_int16_mono(pcm24, 24000, 48000)
+    assert len(pcm48_out) == 1920 * 2
+
+    # Immediately-exiting paplay/aplay must be marked bad so playback fails over.
+    player = _LiveAudioPlayer.__new__(_LiveAudioPlayer)
+    player._bad_backends = set()
+    dead_proc = MagicMock()
+    dead_proc.poll.return_value = 1
+    dead_proc.stderr.read.return_value = b"Connection refused"
+    assert player._verify_proc_alive(dead_proc, "paplay:usb") is False
+    assert "paplay:usb" in player._bad_backends

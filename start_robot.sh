@@ -93,16 +93,16 @@ fi
 _slog "Python: $PYTHON_BIN  ($("$PYTHON_BIN" --version 2>&1))"
 
 # ── Auto-provision lightweight cloud deps after `git pull` ───────────────────
-# Fast (<0.1s) no-op when already installed; if a fresh `git pull` added new
-# cloud voice/LLM deps (e.g. edge-tts, google-genai), install them once with a
-# bounded timeout so offline boot still proceeds cleanly.
-if ! "$PYTHON_BIN" -c "import google.genai, edge_tts, aiohttp, dotenv" 2>/dev/null; then
+# Auto-provision/upgrade lightweight cloud deps after `git pull`.
+# Checks for google.genai Live API support (`LiveConnectConfig` + `RealtimeInputConfig`)
+# so an older google-genai on the Pi upgrades automatically once on boot.
+if ! "$PYTHON_BIN" -c "import google.genai, edge_tts, aiohttp, dotenv; from google.genai import types; assert hasattr(types, 'LiveConnectConfig') and hasattr(types, 'RealtimeInputConfig')" 2>/dev/null; then
     _slog "installing/updating lightweight cloud deps (google-genai, edge-tts, groq, aiohttp, python-dotenv)..."
     PIP_BIN="$(dirname "$PYTHON_BIN")/pip"
     if [ -x "$PIP_BIN" ]; then
-        timeout 90 "$PIP_BIN" install -q --upgrade google-genai edge-tts groq aiohttp python-dotenv >> "$SHELL_LOG" 2>&1 || true
+        timeout 120 "$PIP_BIN" install -q --upgrade google-genai edge-tts groq aiohttp python-dotenv >> "$SHELL_LOG" 2>&1 || true
     else
-        timeout 90 "$PYTHON_BIN" -m pip install -q --upgrade google-genai edge-tts groq aiohttp python-dotenv >> "$SHELL_LOG" 2>&1 || true
+        timeout 120 "$PYTHON_BIN" -m pip install -q --upgrade google-genai edge-tts groq aiohttp python-dotenv >> "$SHELL_LOG" 2>&1 || true
     fi
 fi
 
